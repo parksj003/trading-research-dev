@@ -52,5 +52,6 @@ def test_old_scan_current_price_and_stale_candidate():
     at = render(doc)
     assert not at.exception and not at.error
     assert "오래된 구성종목" in at.warning[0].value
-    assert any("가격 지연" in v.value for v in at.text)
+    assert any("분석 2025-11-24" in v.value and "가격 2025-11-25 · 가격 지연" in v.value for v in at.text)
+    assert any("섹터 분석 기준일 2025-11-24" in v.value for v in at.caption)
     assert any("2025-11-24" in v.value and "2025-11-25" in v.value for v in at.markdown)

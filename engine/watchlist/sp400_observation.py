@@ -37,9 +37,18 @@ def latest_session(now):
     return session.date().isoformat()
 
 
+def latest_price(history):
+    if history is None or history.empty or "Close" not in history:
+        return None
+    close = history["Close"].iloc[-1]
+    if pd.isna(close) or not math.isfinite(close) or close <= 0:
+        return None
+    return history.index[-1].date().isoformat(), float(close)
+
+
 def scan(cfg, members, histories, caps, target, now):
     bench = histories.get(BENCH, pd.DataFrame())
-    if bench.empty or bench.index[-1] != pd.Timestamp(target) or len(bench) < 200:
+    if len(bench) < 200 or not latest_price(bench) or bench.index[-1] != pd.Timestamp(target):
         raise ValueError("benchmark_missing_or_stale")
     market = cfg["market"]
     below = cfg["market_regime"]["risk_off_below_200dma"]
@@ -117,10 +126,11 @@ def refresh(rows, histories, target):
     for row in rows:
         row = dict(row)
         h = histories.get(row["ticker"], pd.DataFrame())
-        if not h.empty:
-            as_of = h.index[-1].date().isoformat()
+        price = latest_price(h)
+        if price is not None:
+            as_of, close = price
             if row["as_of"] <= as_of <= target:
-                row.update(as_of=as_of, last_close=float(h.Close.iloc[-1]))
+                row.update(as_of=as_of, last_close=close)
         row["stale"] = row["as_of"] != target
         result.append(row)
     return result
@@ -137,7 +147,7 @@ def observe(directory, enabled, now, cfg, prices, get_members=constituents):
     last = previous.get("scan", {})
     due = not last or len(core.get_calendar("US").sessions_in_range(last["full_scan_date"], target)) >= 3
     metrics = dict(price_targets=0, price_cache_hits=0, price_cache_misses=0, price_missing_or_stale=0,
-                   download_batch_calls=0, download_batch_retries=0, download_batch_exceptions=0, seconds={})
+                   download_batch_calls=0, download_batch_retries=0, download_batch_exceptions=0, http_requests=None, seconds={})
     doc = dict(HEADER, checked_at=now.isoformat(), session=target, mode="full" if due else "tracked",
                status="ok", scan=last, membership=previous.get("membership", {}), metrics=metrics)
     rows = previous.get("candidates", [])
@@ -161,6 +171,11 @@ def observe(directory, enabled, now, cfg, prices, get_members=constituents):
                 attempted = set(caps) | {BENCH}
                 histories = prices.histories(sorted(attempted), target, metrics)
             with timed(metrics, "screen"):
+                current = [latest_price(histories.get(t)) for t in caps]
+                missing = sum(price is None or price[0] != target for price in current)
+                metrics["full_scan_missing_prices"] = missing
+                if missing:
+                    raise ValueError("incomplete_constituent_prices")
                 doc["scan"], rows = scan(cfg, members, histories, caps, target, now)
                 doc["scan"]["membership"] = doc["membership"]
     except Exception as exc:

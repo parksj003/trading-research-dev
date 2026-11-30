@@ -76,12 +76,13 @@ def render(read, now=None):
         if source.get("stale"):
             st.warning("오래된 구성종목 캐시 · 출처 조회 또는 검증 실패로 마지막 정상 목록을 사용했습니다.")
         scan = doc["scan"]
+        if doc.get("metrics", {}).get("full_scan_missing_prices"):
+            st.warning(f"전체 탐색 가격 누락·지연 {doc['metrics']['full_scan_missing_prices']}개")
         if not scan:
             st.info("완료된 전체 탐색이 없습니다.")
             return
         st.write(f"전체 탐색일 **{scan['full_scan_date']}** · 후보 최근 가격 기준일 **{doc['price_as_of'] or '없음'}**")
-        if doc["mode"] == "tracked":
-            st.caption("후보 가격 갱신일입니다. RS·국면·Breadth·섹터는 전체 탐색일 기준입니다.")
+        st.caption(f"RS·국면·Breadth·섹터 분석 기준일 {scan['full_scan_date']}")
         b = scan["breadth"]
         st.write(f"**{scan['benchmark']} 국면** {scan['regime']['signal_light']} · "
                  f"**Breadth 커버리지** {b['breadth_valid_count']}/{b['breadth_total']} ({b['breadth_coverage_pct']}%)")
@@ -92,7 +93,7 @@ def render(read, now=None):
         for r in doc["candidates"]:
             freshness = " · 가격 지연" if r["as_of"] < expected else ""
             st.text(f"{r['ticker']}  {r['name']}\n{r['sector']} · RS {r['rs_score']:.1f} · "
-                    f"${r['last_close']:,.2f}\n{r['as_of']}{freshness}")
+                    f"분석 {scan['full_scan_date']}\n${r['last_close']:,.2f} · 가격 {r['as_of']}{freshness}")
         st.subheader("섹터 강도")
         st.dataframe(pd.DataFrame(scan["sectors"]).rename(columns={"sub_rank": "순위", "sector": "섹터",
                      "sector_power": "강도", "univ_total": "표본", "passed_cnt": "통과"}), hide_index=True)

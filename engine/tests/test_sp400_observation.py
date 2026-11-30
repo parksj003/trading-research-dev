@@ -245,3 +245,24 @@ def test_workflow_dependency_and_write_scope():
     assert "vars.SP400_OBSERVATION_ENABLED" in worker and "head_repository.full_name == github.repository" in worker
     assert "git add -- watchlist/published/sp400-observation" in worker
     assert "path: watchlist/sp400-cache" in worker and "actions/cache/restore@" in worker
+
+
+
+@pytest.mark.parametrize("missing", ["LOW", "LARGE"])
+def test_partial_full_scan_keeps_ranks_and_individual_price_dates(tmp_path, missing):
+    prices = SyntheticPrices()
+    cfg = deepcopy(core.DEFAULT_CONFIG)
+    def run(day):
+        return observation.observe(tmp_path, True, at(day), cfg, prices, synthetic_members)
+    previous = run("2025-11-24")
+    daily = run("2025-11-25")
+    prices.lag.add(missing)
+    report = run("2025-11-26")
+    assert report["status"] == "failed" and report["scan"] == previous["scan"]
+    assert report["metrics"]["full_scan_missing_prices"] == 1
+    assert report["metrics"]["http_requests"] is None
+    row = report["candidates"][0]
+    assert row["ticker"] == "LOW" and row["rs_score"] == previous["candidates"][0]["rs_score"]
+    assert row["as_of"] == (daily["price_as_of"] if missing == "LOW" else report["session"])
+    assert row["stale"] == (missing == "LOW")
+    assert run("2025-11-26") == report and len(prices.calls) == 3
