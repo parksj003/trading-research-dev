@@ -196,7 +196,7 @@ def test_private_menu_stays_hidden_with_old_secrets_and_sessions(cloud_secrets,m
     at.run()
     assert not at.exception
     assert at.radio(key='main_page').options == ['🧭 1. 국면·나침반', '🏭 2. 주도 섹터',
-        '🎯 3. 전술·멀티차트', '🧪 4. 실전 검증', 'ℹ️ 5. 데이터', '📌 6. 관심종목·매크로']
+        '🎯 3. 전술·멀티차트', '🧪 4. 실전 검증', 'ℹ️ 5. 데이터', '📌 6. 관심종목·매크로', 'S&P 400 관찰']
     assert at.radio(key='main_page').value == '🧭 1. 국면·나침반'
 
 
