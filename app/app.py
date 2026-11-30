@@ -36,6 +36,7 @@ import streamlit as st
 import portfolio_view
 from base_count_view import load_base_counts, attach_base_counts, observation_filters, render_base_panel, add_base_overlay
 from sector_review_view import load_sector_review, render_sector_review
+import sp400_view
 from manual_watchlist_view import PAGE_LABEL as MANUAL_PAGE, render_manual_watchlist
 from manual_snapshot_source import load_published_eod
 from ohlcv_chart import add_price_traces
@@ -3754,12 +3755,21 @@ def main() -> None:
         st.cache_data.clear()
         st.rerun()
 
-    page_labels = ["🧭 1. 국면·나침반", "🏭 2. 주도 섹터", "🎯 3. 전술·멀티차트", "🧪 4. 실전 검증", "ℹ️ 5. 데이터", MANUAL_PAGE]
+    page_labels = ["🧭 1. 국면·나침반", "🏭 2. 주도 섹터", "🎯 3. 전술·멀티차트", "🧪 4. 실전 검증", "ℹ️ 5. 데이터", MANUAL_PAGE, sp400_view.PAGE]
     # Retire the private menu even when its old Cloud Secrets remain configured.
     # Reset sessions that were displaying it before this deployment.
     if st.session_state.get("main_page") == "💼 내 포트폴리오":
         st.session_state["main_page"] = page_labels[0]
     selected_page = st.radio("분석 화면", page_labels, horizontal=True, label_visibility="collapsed", key="main_page")
+
+    if selected_page == sp400_view.PAGE:
+        source = get_source()
+        if not source:
+            st.info("관찰 데이터 소스가 설정되지 않았습니다.")
+            return
+        key = json.dumps({k: v for k, v in source.items() if k != "token"}, sort_keys=True)
+        sp400_view.render(lambda rel: fetch_file(key, "sp400-observation-v1", rel, source))
+        return
 
     if selected_page == MANUAL_PAGE:
         manual_src = get_source()
