@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+from typing import NamedTuple
 
 import pandas as pd
 import plotly.graph_objects as go
@@ -39,21 +40,31 @@ def series(chart):
     return frame
 
 
+class CycleReturns(NamedTuple):
+    peak_date: str
+    peak_pct: float
+    current_pct: float
+    peak_cost: float
+    current_cost: float
+
+
 def cycle_returns(frame, fills, as_of):
     """Gross close return versus each session's then-current moving average cost."""
     if not fills or any(t["date"] not in frame.index or t["date"] > as_of or
                         not number(t.get("after_avg")) for t in fills):
         return None
     avg = pd.Series({t["date"]: t["after_avg"] for t in fills}, dtype=float)
-    ret = (frame.c / avg.reindex(frame.index).ffill() - 1).dropna() * 100
+    avg = avg.reindex(frame.index).ffill()
+    ret = (frame.c / avg - 1).dropna() * 100
     if ret.empty:
         return None
-    return ret.idxmax(), float(ret.max()), float(ret.iloc[-1])
+    peak = ret.idxmax()
+    return CycleReturns(peak, ret.at[peak], ret.iloc[-1], avg.at[peak], avg.iloc[-1])
 
 
 def review(position, chart, fills, now, stale, recon):
     r = dict(position=position, fills=fills, rank=3, state="자료 확인", color=AMBER, add="판정 보류",
-             reason="확정 일봉이 없습니다.", frame=None, returns=None, pivot=None, trail=None, patterns=[])
+             reason="확정 일봉이 없습니다.", frame=None, returns=None, price_from_peak_pct=None, pivot=None, trail=None, patterns=[])
     if not chart or not chart.get("d"):
         return r
     frame = r["frame"] = series(chart)
@@ -87,7 +98,14 @@ def review(position, chart, fills, now, stale, recon):
     if position.get("plan_date") and str(position["plan_date"]) > day:
         r["reason"] = "현재 손절 계획이 차트 기준일 이후에 기록됨"
         return r
-    r["returns"] = cycle_returns(frame, fills, day)
+    start = fills[0]["date"]
+    if start in frame.index:
+        closes = frame.loc[start:day, "c"]
+        if closes.gt(0).all() and closes.notna().all():
+            peak = closes.idxmax()
+            r.update(peak_close_day=peak, peak_close=closes.at[peak],
+                     price_from_peak_pct=(closes.iloc[-1] / closes.at[peak] - 1) * 100)
+            r["returns"] = cycle_returns(frame, fills, day)
     if stale or not chart.get("next_close") or now >= pd.Timestamp(chart["next_close"]):
         r["reason"] = f"가격 또는 스냅샷 갱신 필요 · 마지막 종가 {day}"
         return r
@@ -202,10 +220,11 @@ def render(data, held, now, stale, label):
         row = review(p, chart, fills, now, stale, data.get("reconciliation") or {})
         row["title"] = f"{label(p)} · {p['market']} / {p['account']}"
         items.append(row)
-    items.sort(key=lambda r: (r["rank"], -(r["returns"][1]-r["returns"][2]) if r["returns"] else 0, r["title"]))
+    items.sort(key=lambda r: (r["rank"], r["price_from_peak_pct"] if r["price_from_peak_pct"] is not None else math.inf,
+                              r["title"]))
     st.subheader("마감 점검 순서")
     st.dataframe([{"종목 · 계좌":r["title"], "보유 판단":r["state"], "근거":r["reason"], "추가매수 위치":r["add"],
-                   "고점 이익 반납(%p)":round(r["returns"][1]-r["returns"][2],1) if r["returns"] and r["returns"][1]>0 else None,
+                   "보유 중 최고 종가 대비(%)":round(r["price_from_peak_pct"],1) if r["price_from_peak_pct"] is not None else None,
                    "가격 기준일":r["frame"].index[-1] if r["frame"] is not None else "미확인"} for r in items],
                  hide_index=True, width="stretch")
     markets = source.get("markets", {})
@@ -214,6 +233,10 @@ def render(data, held, now, stale, label):
         + ("" if v.get("regime_quality") == "ok" else " · 자료 점검") + ")"
         for m,v in markets.items()) or "게시 자료 미확인"))
     st.subheader("보유 멀티차트")
+    st.caption("◆ 워치리스트 종목 매도압력일은 종가가 전일 대비 1% 이상 하락하고 거래량이 전일과 직전 20봉 평균을 모두 넘은 날입니다. "
+               "25봉 누계는 최근 25봉의 ◆ 개수입니다. 주가가 회복해도 해당 봉이 집계 기간을 벗어날 때까지 포함합니다.")
+    st.caption("매매일지의 종목 분배일은 전일보다 거래량이 늘고 설정한 하락 기준(변동성 배수 또는 고정 %)을 충족한 날입니다. "
+               "회복 해제를 켜면 이후 종가가 해당 분배일 종가에서 설정 폭(기본 +5%)만큼 오를 때 집계에서 제외합니다.")
     layout, period, overlay = st.columns([2,1,1])
     columns = layout.radio("한 줄당 차트 수 (열 지정)", [1,2,3,4], index=1, horizontal=True, key="portfolio_grid_cols")
     bars = period.selectbox("기간", [60,120,250], format_func=lambda n:f"{n}거래일", key="portfolio_review_bars")
@@ -236,14 +259,19 @@ def render(data, held, now, stale, label):
                 ret = r["returns"]
                 st.caption(f"{day} 종가 {show(frame.c.iloc[-1])}　·　{r['add']}")
                 st.plotly_chart(chart_figure(r, bars, show_dots, compact=columns >= 3),width="stretch",key=f"portfolio_review_chart_{title}",config={"displayModeBar":False})
-                if ret:
-                    st.write(f"최고 {ret[1]:+.1f}% ({ret[0]}) → 현재 {ret[2]:+.1f}%"
-                             + (f"　·　이익 반납 {ret[1]-ret[2]:.1f}%p" if ret[1]>0 else ""))
+                if r["price_from_peak_pct"] is not None:
+                    st.write(f"보유 중 최고 종가 {show(r['peak_close'])} ({r['peak_close_day']}) → "
+                             f"현재 {show(frame.c.iloc[-1])}　·　고점 대비 {r['price_from_peak_pct']:.1f}%")
                 else:
-                    st.caption("사이클 최고 수익률·반납폭 미확인")
+                    st.caption("보유 중 최고 종가 대비 등락률 미확인")
+                if ret:
+                    st.caption(f"당일 평단 기준 평가수익률　최고 {ret.peak_pct:+.1f}% ({ret.peak_date}, 평단 {show(ret.peak_cost)})"
+                               f" → 현재 {ret.current_pct:+.1f}% (평단 {show(ret.current_cost)})")
+                else:
+                    st.caption("당일 평단 기준 평가수익률 미확인")
                 pressure = frame.pressure.tail(25)
                 count = str(int(pressure.sum())) if len(pressure)==25 and pressure.notna().all() else "미확인"
-                st.caption(f"종목 매도압력 {count}일 / 25봉　·　{r.get('rs_label','지수 대비 RS')} "
+                st.caption(f"◆ 워치리스트 매도압력 {count}일 / 25봉　·　{r.get('rs_label','지수 대비 RS')} "
                            + " / ".join(show(x,1) for x in (r.get("rs") or [None]))+"%p")
                 risk = p["risk"]
                 st.caption(f"손절 {show(risk.get('stop'))} ({'평단 기준 기본값' if risk.get('default') else '매수 일지 '+str(p.get('plan_date') or '날짜 미확인')})"
@@ -263,7 +291,7 @@ def render(data, held, now, stale, label):
                 render_fills(r["fills"])
     with st.expander("판독 기준과 자료 범위"):
         st.caption(f"트레일링 설정 {source.get('trail_rule', '미확인')} · 확인 {source.get('trail_confirm', '미확인')}봉 (샹들리에는 1봉). 미산정 값은 차트에서 생략합니다.")
-        st.write("오닐의 가격·거래량 관점에서 종가가 1% 이상 하락하고 거래량이 전일 및 직전 20봉 평균을 모두 넘은 날을 거래량 패널에 표시합니다. 지수 분배일은 시장 게시본의 별도 집계입니다.")
+        st.write("오닐의 가격·거래량 관점으로 시장과 종목의 압력을 구분합니다. 지수 분배일은 시장 게시본에서 읽고, 종목의 25봉 중 거래량 근거가 부족한 날이 있으면 누계는 미확인으로 표시합니다.")
         st.write("블루닷은 동일 거래일의 종목 종가 ÷ 지수 종가가 최근 최대 252봉 고점의 99.5% 이상이고 종가는 같은 기간 고점보다 2% 이상 낮은 날입니다. 최소 180개 연속 비교봉이 필요합니다.")
         st.write("미너비니의 추세·베이스 관점으로 50일 지지와 사전에 형성된 피벗까지의 거리를 따로 봅니다. 라이언의 돌파 후 수급 관점에서 눌림 때 거래량과 지지 회복을 함께 확인합니다.")
-        st.write("삼각형·사각형은 원장 체결가입니다. 현재 손절·피벗·트레일링 값은 마지막 날짜에만 표시합니다. 최고·현재 수익률은 보유 기간 매일의 종가와 당일 평단 기준이며 수수료·실현손익을 제외합니다. 일봉은 Yahoo, 보유 수량은 원장의 기존 정수 체결 정책을 따릅니다.")
+        st.write("삼각형·사각형은 원장 체결가입니다. 현재 손절·피벗·트레일링 값은 마지막 날짜에만 표시합니다. 종가 고점은 현재 보유 사이클의 첫 체결일부터 계산합니다. 평가수익률은 매일의 종가와 당일 평단 기준입니다. 추가매수로 평단이 오르면 주가가 같아도 수익률은 낮아집니다. 수수료와 실현손익은 제외합니다. 일봉은 Yahoo, 보유 수량은 원장의 기존 정수 체결 정책을 따릅니다.")

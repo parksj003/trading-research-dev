@@ -283,7 +283,7 @@ def test_review_differentiates_pressure_support_and_confirmed_break():
     chart, pos, fills = sample(119,False)
     r = read(chart,pos,fills)
     assert r['state']=='매도압력 · 지지 유지' and '추격 보류' in r['add']
-    assert r['returns'][1:] == pytest.approx((25,19))
+    assert (r['returns'].peak_pct, r['returns'].current_pct) == pytest.approx((25,19))
     old = h.series(chart)
     chart['c'][-1] = 86
     assert old.pressure.iloc[:-1].equals(h.series(chart).pressure.iloc[:-1])
@@ -323,3 +323,41 @@ def test_holdings_grid_always_shows_all_charts_when_columns_change():
     assert "RS 블루닷" in traces()
     at.checkbox(key="portfolio_review_blue_dots").uncheck().run()
     assert "RS 블루닷" not in traces()
+
+
+def test_price_drawdown_and_cost_change_are_separate_in_the_grid():
+    import holdings_review as h
+    import pandas as pd
+
+    dates = pd.bdate_range(end="2026-11-30", periods=60).strftime("%Y-%m-%d").tolist()
+    charts, positions, trades = {}, [], []
+    for code, last in (("ADD",120.), ("DROP",96.)):
+        # The 150 pre-entry close is outside the current cycle.
+        close = [90.] * 60
+        close[0], close[-7:] = 150., [100.,98.,105.,120.,120.,120.,last]
+        volume = [100.] * 60
+        volume[-6] = 200.
+        chart = dict(d=dates, c=close, o=close, h=close, l=close, v=volume, next_close="2026-12-01T21:05Z")
+        charts["US/"+code] = chart
+        p = dict(account="demo", code=code, market="US", currency="USD", inventory_verified=True,
+                 risk=dict(stop=85., status="ok"))
+        positions.append(p)
+        fill = dict(account="demo",code=code,market="US",cycle_start=dates[-7],date=dates[-7],
+                    side="buy",qty=10,unit_price=100.,after_avg=100.)
+        trades.append(fill)
+        if code == "ADD":
+            trades.append(dict(fill,date=dates[-1],unit_price=120.,after_avg=110.))
+        # Rebound from 98 to 105 retains the earlier diamond in the 25-bar count.
+        pressure = h.series(chart).pressure.tail(25)
+        assert pressure.sum() == 1 and pressure.at[dates[-6]]
+    data = dict(close_review=dict(charts=charts), analytics=dict(trades=trades))
+    at = AppTest.from_string("import holdings_review as h\nimport pandas as pd\n"
+        + f"h.render({data!r},{positions!r},pd.Timestamp('2026-12-01T13:00Z'),False,lambda p:p['code'])").run()
+    assert not at.exception
+    table = at.dataframe[0].value
+    assert table["종목 · 계좌"].tolist() == ["DROP · US / demo", "ADD · US / demo"]
+    assert table["보유 중 최고 종가 대비(%)"].tolist() == [-20.,0.]
+    labels = [item.value for item in at.caption]
+    assert any("최고 +20.0%" in t and "현재 +9.1% (평단 110.00)" in t for t in labels)
+    assert any("최고 +20.0%" in t and "현재 -4.0% (평단 100.00)" in t for t in labels)
+    assert sum("◆ 워치리스트 매도압력 1일 / 25봉" in t for t in labels) == 2
