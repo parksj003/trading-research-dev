@@ -154,6 +154,7 @@ def test_snapshot_writes_only_private_derivative_and_pins_ledger(monkeypatch):
         if path==collector.LEDGER_PATH:return text,'blob'
         return None,None
     hc={'tech':{},'levels':{},'errs':[], 'ledger':df,'rows':[], 'recon':[]}
+    monkeypatch.setattr(collector,'fetch_yf_candles',lambda *a,**k:[])
     monkeypatch.setattr(collector,'read_repo_text',read)
     monkeypatch.setattr(collector,'fetch_yf_history',lambda *a,**k:([],[],[],0))
     monkeypatch.setattr(collector,'HOLDINGS_OK',set())
@@ -460,3 +461,24 @@ def test_undated_nav_does_not_become_account_exposure():
     assert out['summary']['exposure_pct'] is None
     assert out['summary']['nav_status']=='unconfirmed'
 
+
+
+def test_review_history_never_uses_a_future_or_missing_session():
+    from watchlist import trend_watchlist as w
+    dates = pd.to_datetime(["2026-11-23", "2026-11-25", "2026-11-27", "2026-11-30"])
+    hist = pd.DataFrame(dict(Open=10, High=11, Low=9, Close=10, Volume=[100,120,0,200],
+                             observed=[True, True, False, True], split=False), index=dates)
+    # Early close on Friday; Monday's price is still intraday.
+    chart = engine.review_history(hist, "US", pd.Timestamp("2026-11-30T18:00Z"), w)
+    assert chart["d"] == ["2026-11-25", "2026-11-27"]
+    assert pd.isna(chart["v"][-1]) and pd.isna(chart["o"][-1])
+    assert chart["next_close"] == "2026-11-30T21:05:00+00:00"
+    assert hist["Volume"].iloc[-1] == 200
+
+
+def test_open_cycle_fills_keep_execution_price_and_cost_at_each_trade():
+    trades = snapshot(base())["analytics"]["trades"]
+    group = [t for t in trades if t["account"] == "CMA"]
+    assert [t["unit_price"] for t in group] == [100,120,130]
+    assert [t["after_avg"] for t in group] == [100,110,110]
+    assert {t["cycle_start"] for t in group} == {"2026-10-01"}

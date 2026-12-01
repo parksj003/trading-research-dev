@@ -208,6 +208,7 @@ def build_snapshot(ledger, *, generated_at, ledger_sha, quotes=None, levels=None
             risk = holding_risk({'qty': qty, 'value': item['value'], 'cost': qty * avg},
                                 levels.get((code, currency)), limits=limits)
         item['risk'] = risk
+        item['plan_date'] = (levels.get((code, currency)) or {}).get('src')
         item['trend_state'] = trend_state(item)
         if risk['stop'] is None:
             flags.append('stop_missing')
@@ -365,6 +366,8 @@ def trade_analytics(df, events):
                            'account': str(account), 'market': market, 'code': code, 'currency': currency,
                            'date': str(row['date']), 'side': 'sell' if row['_sell'] else 'buy',
                            'qty': float(row['qty']), 'amount': float(row['total_amt']),
+                           'unit_price': pd.to_numeric(row.get('unit_price'), errors='coerce'),
+                           'cycle_start': cycle['start'], 'after_avg': ma.loc[idx, 'after_avg'],
                            'ma_realized': None if pd.isna(pnl) else float(pnl),
                            'fifo_realized': sale.get('gross'), 'fifo_recorded_costs_net': sale.get('recorded_costs_net'),
                            'entry_signal': cycle['entry_signal'], 'quality': list(cycle['quality'])})
@@ -498,3 +501,31 @@ def trend_state(position):
         return 'normal_trend'
     return 'data_unknown'
 
+
+
+def review_history(hist, market, now, watchlist):
+    """Bounded, consecutive closed sessions. Keep missing source OHLC/volume explicit."""
+    ready = watchlist.session_ready_times(hist.index, market)
+    hist = hist.loc[ready.le(now)].tail(260)
+    if hist.empty:
+        return None
+    cal = watchlist.get_calendar(market)
+    sessions = cal.sessions_in_range(hist.index[0], hist.index[-1])
+    missing = sessions.difference(hist.index)
+    if len(missing):
+        hist = hist.loc[hist.index > missing[-1]]
+    if hist.empty:
+        return None
+    last = hist.index[-1]
+    try:
+        next_ready = watchlist.session_ready_times([cal.next_session(last)], market).iloc[0]
+    except (IndexError, ValueError):
+        next_ready = pd.NaT
+    raw = hist.get("observed", pd.Series(False, index=hist.index)).eq(True)
+    chart = {"d": hist.index.strftime("%Y-%m-%d").tolist(), "c": hist["Close"].tolist(),
+             "next_close": None if pd.isna(next_ready) else next_ready.isoformat(),
+             "splits": hist.index[hist.get("split", pd.Series(False, index=hist.index)).eq(True)].strftime("%Y-%m-%d").tolist()}
+    for key, col in (("o", "Open"), ("h", "High"), ("l", "Low")):
+        chart[key] = hist[col].where(raw).tolist()
+    chart["v"] = hist["Volume"].where(hist["Volume"].gt(0)).tolist()
+    return chart

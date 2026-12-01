@@ -1,6 +1,10 @@
 name: Trading Journal Collector
 
 on:
+  workflow_run:
+    workflows: [watchlist]
+    branches: [main]
+    types: [completed]
   workflow_dispatch:
     inputs:
       mode:
@@ -55,16 +59,21 @@ on:
         default: false
         type: boolean
 
-concurrency:
-  group: trading-journal
-  cancel-in-progress: false
-
 env:
   TZ: Asia/Seoul
   PORTFOLIO_SNAPSHOT_ENABLED: 'false'
 
 jobs:
   collect-data:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (vars.HOLDINGS_REVIEW_EOD == 'true' && github.event.repository.private == true &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+    concurrency:
+      group: ${{ (github.event_name == 'workflow_run' || inputs.mode == 'portfolio') && 'private-portfolio' || 'trading-journal' }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -128,13 +137,13 @@ jobs:
           DATA_REPO_NAME: ${{ github.repository }}
           DATA_REPO_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          MODE: ${{ inputs.mode }}
+          MODE: ${{ github.event_name == 'workflow_run' && 'portfolio' || inputs.mode }}
           IN_MARKET: ${{ inputs.market }}
           IN_DATE: ${{ inputs.date }}
           IN_DATE_END: ${{ inputs.date_end }}
           IN_TARGET: ${{ inputs.target }}
           IN_INPUT: ${{ inputs.input }}
-          IN_APPLY: ${{ inputs.apply }}
+          IN_APPLY: ${{ github.event_name == 'workflow_run' || inputs.apply }}
           IN_OVERWRITE: ${{ inputs.overwrite }}
           IN_DELETE: ${{ inputs.delete }}
         run: |

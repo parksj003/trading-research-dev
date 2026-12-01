@@ -1495,11 +1495,12 @@ def ensure_market_journal(repo, date_iso: str, now: datetime, force: bool = Fals
 LAST_CANDLE_ERR = {}  # (시장, 코드) → NH 일봉 조회 실패 사유 (계좌/금액 정보 없음)
 
 
-def fetch_yf_candles(symbol: str, range_str: str = "1y"):
+def fetch_yf_candles(symbol: str, range_str: str = "1y", evidence=False):
     """야후 일봉(OHLCV). 받지 못하면 빈 리스트. NH 일봉 조회 실패 시 폴백용."""
     for host in YF_HOSTS:
         try:
-            r = HTTP.get(f"https://{host}/v8/finance/chart/{symbol}?interval=1d&range={range_str}",
+            events = "&events=splits" if evidence else ""
+            r = HTTP.get(f"https://{host}/v8/finance/chart/{symbol}?interval=1d&range={range_str}{events}",
                          headers={"User-Agent": BROWSER_UA}, timeout=10)
             if r.status_code != 200:
                 continue
@@ -1510,6 +1511,8 @@ def fetch_yf_candles(symbol: str, range_str: str = "1y"):
             ts = res.get("timestamp") or []
             off = (res.get("meta") or {}).get("gmtoffset") or 0
             q = (res.get("indicators", {}).get("quote") or [{}])[0]
+            split_dates = {datetime.fromtimestamp(e["date"] + off, timezone.utc).strftime("%Y%m%d")
+                           for e in (res.get("events", {}).get("splits", {}) if evidence else {}).values()}
             by_date = {}
             for i, t in enumerate(ts):
                 try:
@@ -1524,6 +1527,10 @@ def fetch_yf_candles(symbol: str, range_str: str = "1y"):
                     continue
                 d = datetime.fromtimestamp(t + off, timezone.utc).strftime("%Y%m%d")
                 by_date[d] = {"date": d, "open": o, "high": max(h, o, c), "low": min(l, o, c), "close": c, "vol": float(v)}
+                if evidence:
+                    raw_ohlc = all(q[k][i] and q[k][i] > 0 for k in ("open", "high", "low"))
+                    by_date[d]["observed"] = bool(raw_ohlc and l <= min(o, c) <= max(o, c) <= h)
+                    by_date[d]["split"] = d in split_dates
             if by_date:
                 return [by_date[k] for k in sorted(by_date)]
         except Exception as e:
@@ -3931,6 +3938,10 @@ def save_portfolio_snapshot(repo, now, context=None, *, apply=True):
     closed = [c for c in history["cycles"] if c["end"] and not c["quality"]
               and 0 <= (now.date() - pd.Timestamp(c["end"]).date()).days <= 90]
     closed.sort(key=lambda c: c["end"], reverse=True)
+    open_keys = {(c["market"], c["code"]) for c in history["cycles"] if c["end"] is None}
+    charts = {}
+    for key in sorted(open_keys):
+        diagnostics.setdefault(key, {})
     # Limit API work; rows beyond the cap still appear as data_unknown.
     for c in closed[:20]:
         diagnostics.setdefault((c["market"], c["code"]), {})
@@ -3945,17 +3956,33 @@ def save_portfolio_snapshot(repo, now, context=None, *, apply=True):
         try:
             hist = pd.DataFrame()
             benchmark = "SPY"
+            held_symbol = (market, code) in open_keys
             for symbol in _yf_symbols(market, code):
-                hist = frame(fetch_yf_candles(symbol), market)
+                rows = fetch_yf_candles(symbol, "1y", held_symbol)
+                hist = frame(rows, market)
                 if not hist.empty:
                     if market == "KR":
                         benchmark = "^KQ11" if symbol.endswith(".KQ") else "^KS11"
                     break
+            chart = None
+            if held_symbol and not hist.empty:
+                chart = portfolio.review_history(hist, market, now, watchlist)
+                if chart:
+                    charts[f"{market}/{code}"] = chart
+                    quotes[(market, code)] = {"price": chart["c"][-1], "as_of": chart["d"][-1], "source": "Yahoo daily"}
             if benchmark not in bench_cache:
                 bench_cache[benchmark] = frame(fetch_yf_candles(benchmark), market)
+            if chart and LIMITS["holdings_rs"]:
+                bench = bench_cache[benchmark]
+                bdates = bench.index.strftime("%Y-%m-%d").tolist() if not bench.empty else []
+                periods = LIMITS["rs_periods"]
+                chart["rs_label"] = f"{benchmark} 대비 {'/'.join(map(str, periods))}일"
+                chart["rs"] = [calc_rs(chart["d"], chart["c"], (bdates, bench["Close"].tolist()), n)
+                               if len(chart["d"]) > n and chart["d"][-1] in bdates and chart["d"][-1-n] in bdates else None
+                               for n in periods]
             features = watchlist.compute_features(hist, bench_cache[benchmark], cfg) if not hist.empty and not bench_cache[benchmark].empty else None
             if features:
-                diagnostics[(market, code)].update({k: features.get(k) for k in ("exit_signal", "sma10", "sma20", "sma50", "sma200", "is_stale_price", "as_of", "is_actionable", "is_breakout", "base_len_days", "setup_stage")})
+                diagnostics[(market, code)].update({k: features.get(k) for k in ("exit_signal", "sma10", "sma20", "sma50", "sma200", "is_stale_price", "as_of", "is_actionable", "is_breakout", "base_len_days", "setup_stage", "pivot_price", "pivot_inputs_as_of", "buy_zone_high", "is_true_vcp", "pocket_pivot", "volume_observed")})
                 d = diagnostics[(market, code)]
                 n = int(features.get("base_len_days", 0))
                 d["setup_started_at"] = hist.index[-n].strftime("%Y-%m-%d") if 0 < n <= len(hist) else None
@@ -3997,6 +4024,25 @@ def save_portfolio_snapshot(repo, now, context=None, *, apply=True):
         equity_krw=LIMITS["equity_krw"], market_source=market_source,
         reconciliation=recon, limits=LIMITS, signal_events=market["events"],
         equity_as_of=os.getenv("PORTFOLIO_EQUITY_AS_OF"), names=names)
+    starts = {(c["account"], c["market"], c["code"]): c["start"] for c in history["cycles"] if c["end"] is None}
+    balances = {}
+    for row in hc["rows"]:
+        key = (row["account"], row["market"], row["code"])
+        balances[key] = balances.get(key, 0) + float(row["qty"])
+    for position in snapshot["positions"]:
+        key = (position["account"], position["market"], position["code"])
+        position["inventory_verified"] = bool(LIMITS["reconcile_enabled"] and key[:2] in HOLDINGS_OK
+            and key in balances and abs(position["qty"] - balances[key]) <= LIMITS["reconcile_tol"])
+        chart = charts.get(f"{key[1]}/{key[2]}")
+        start = starts.get(key)
+        if chart and start and (LIMITS["trail_line"] != "chandelier" or start >= chart["d"][0]):
+            position["review_trail"] = trail_info(chart["c"], chart["d"], start.replace("-", ""))
+    snapshot["close_review"] = {
+        "charts": charts,
+        "markets": {name: {k: regime.get(k) for k in ("benchmark", "as_of", "distribution_days_25d", "regime_quality")}
+                    for name, regime in market["summary"].get("regimes", {}).items()},
+        "trail_rule": LIMITS["trail_line"], "trail_confirm": LIMITS["trail_confirm"],
+    }
     snapshot["reentry"] = portfolio.reentry_watch(snapshot, diagnostics, market["summary"].get("regimes", {}))
     snapshot["allocation"] = private_allocations(snapshot, market, cfg, watchlist, now)
     # Refuse to replace the snapshot if another writer changed the input meanwhile.

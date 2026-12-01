@@ -126,8 +126,11 @@ def render_position_history(closed, review):
         st.dataframe(pd.DataFrame(rows(closed)), hide_index=True)
 
 
-def render():
-    st.subheader('💼 내 포트폴리오')
+HOLDINGS_PAGE = '보유종목'
+
+
+def render(close_review=False):
+    st.subheader(HOLDINGS_PAGE if close_review else '💼 내 포트폴리오')
     allowed = allowed_emails()
     if not allowed:
         st.warning('Streamlit Cloud Secrets의 루트에 PORTFOLIO_ALLOWED_EMAILS를 설정하세요. '
@@ -159,6 +162,13 @@ def render():
     st.caption(f"생성 기준: {data['generated_at']} · 수수료·세금 제외 이동평균법 · 소수점 거래 계산 제외")
     rec = data.get('reconciliation', {})
     st.caption(f"원장 대조: {rec.get('status', 'not_checked')} · 불일치 {rec.get('mismatch_count', '미확인')}건")
+    if close_review:
+        import holdings_review
+        held, _, uncertain = partition_positions(data)
+        if uncertain:
+            st.warning(f'원장 수량 대조 필요 {len(uncertain)}건')
+        holdings_review.render(data, held, datetime.now(timezone.utc), stale, security_label)
+        return
     summary = data['summary']
     if not summary['complete']:
         st.warning('가격·원가·손절·환율 또는 계산 신뢰도가 불완전하여 통합 위험을 확정하지 않습니다.')

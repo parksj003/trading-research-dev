@@ -1,0 +1,253 @@
+"""Read-only close review of an already authorized private snapshot."""
+from __future__ import annotations
+
+import math
+
+import pandas as pd
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
+import streamlit as st
+
+from ohlcv_chart import add_price_traces
+
+RED, AMBER, GREEN, BLUE = "#c74658", "#aa661b", "#14786e", "#315faa"
+
+
+def number(value):
+    try:
+        result = float(value)
+        return result if math.isfinite(result) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def show(value, digits=2):
+    value = number(value)
+    return "미확인" if value is None else f"{value:,.{digits}f}"
+
+
+def series(chart):
+    frame = pd.DataFrame({k: chart[k] for k in ("d", "o", "h", "l", "c", "v")}).set_index("d")
+    for n in (20, 50):
+        frame[f"s{n}"] = frame.c.rolling(n).mean()
+    prev_volume = frame.v.rolling(20).mean().shift()
+    frame["vr"] = frame.v / prev_volume
+    # Same dated rule as compute_features.dist_days_25d, with an explicit unknown state.
+    frame["pressure"] = ((frame.c.pct_change() <= -.01) & (frame.v > frame.v.shift()) &
+                         (frame.v > prev_volume)).astype("boolean").where(frame.vr.notna())
+    return frame
+
+
+def cycle_returns(frame, fills, as_of):
+    """Gross close return versus each session's then-current moving average cost."""
+    if not fills or any(t["date"] not in frame.index or t["date"] > as_of or
+                        not number(t.get("after_avg")) for t in fills):
+        return None
+    avg = pd.Series({t["date"]: t["after_avg"] for t in fills}, dtype=float)
+    ret = (frame.c / avg.reindex(frame.index).ffill() - 1).dropna() * 100
+    if ret.empty:
+        return None
+    return ret.idxmax(), float(ret.max()), float(ret.iloc[-1])
+
+
+def review(position, chart, fills, now, stale, recon):
+    r = dict(position=position, fills=fills, rank=3, state="자료 확인", color=AMBER, add="판정 보류",
+             reason="확정 일봉이 없습니다.", frame=None, returns=None, pivot=None, trail=None, patterns=[])
+    if not chart or not chart.get("d"):
+        return r
+    frame = r["frame"] = series(chart)
+    day = frame.index[-1]
+    bar = frame.iloc[-1]
+    tech, risk = position.get("diagnostic", {}), position.get("risk", {})
+    advanced = tech.get("as_of") == day and tech.get("advanced_status") == "computed"
+    r["trail"] = position.get("review_trail")
+    r["rs"] = chart.get("rs")
+    r["rs_label"] = chart.get("rs_label", "지수 대비 RS")
+    clean_setup = (advanced and not tech.get("is_stale_price") and len(frame) >= 200 and
+                   frame[['o','h','l','v']].tail(200).notna().all().all() and tech.get("volume_observed") is True)
+    if clean_setup and str(tech.get("pivot_inputs_as_of") or "") == frame.index[-2]:
+        r["pivot"] = number(tech.get("pivot_price"))
+        if tech.get("is_true_vcp"):
+            r["patterns"].append("VCP 수축")
+        if tech.get("pocket_pivot"):
+            r["patterns"].append("포켓 피벗 후보")
+        if number(tech.get("base_len_days")) and tech["base_len_days"] >= 15:
+            r["patterns"].append(f"베이스 {tech['base_len_days']}봉")
+    if len(frame) >= 252 and bar.c >= frame.c.tail(252).max():
+        r["patterns"].append("252일 종가 최고")
+    flags = position.get("quality") or []
+    accounting = {"order_ambiguous", "fractional_excluded", "insufficient_inventory", "negative_inventory", "cost_unknown"}
+    split = bool(fills and any(d >= fills[0]["date"] for d in chart.get("splits", [])))
+    r["split"] = split
+    if set(flags) & accounting or split or not fills or any(t["date"] > day for t in fills):
+        r["reason"] = "체결 순서·수량·분할 또는 보유 사이클과 가격 기준일 대조 필요"
+        return r
+    if position.get("plan_date") and str(position["plan_date"]) > day:
+        r["reason"] = "현재 손절 계획이 차트 기준일 이후에 기록됨"
+        return r
+    r["returns"] = cycle_returns(frame, fills, day)
+    if stale or not chart.get("next_close") or now >= pd.Timestamp(chart["next_close"]):
+        r["reason"] = f"가격 또는 스냅샷 갱신 필요 · 마지막 종가 {day}"
+        return r
+    if not position.get("inventory_verified", recon.get("status") == "checked" and recon.get("mismatch_count") == 0):
+        r["reason"] = "원장과 잔고 대조 미확인"
+        return r
+    stop, trail = number(risk.get("stop")), r["trail"] or {}
+    line = number(trail.get("line"))
+    if stop is not None and bar.c <= stop:
+        r.update(rank=0, state="손절 검토", color=RED, reason=f"종가 {show(bar.c)} ≤ 손절 {show(stop)}")
+    elif line is not None and trail.get("broken") and bar.c < line:
+        r.update(rank=1, state="비중축소 검토", color=RED,
+                 reason=f"{trail['rule'].upper()} {show(line)} 아래 {trail['below']}봉 · 트레일링 이탈")
+    elif pd.isna(bar.s50) or pd.isna(bar.pressure) or stop is None:
+        r["reason"] = "50일선·거래량·손절 계획 중 자료 부족"
+    elif line is not None and bar.c < line:
+        r.update(rank=2, state="트레일링 재점검", color=AMBER,
+                 reason=f"{trail['rule'].upper()} 아래 {trail['below']}봉 · 확인 대기")
+    elif bar.c < bar.s50 or risk.get("status") == "near":
+        r.update(rank=2, state="지지 재점검", color=AMBER,
+                 reason=(f"종가 {show(bar.c)} < 50일선 {show(bar.s50)}" if bar.c < bar.s50
+                         else f"계획 손절 {show(stop)} 근접"))
+    elif frame.pressure.tail(25).count() == 25 and frame.pressure.tail(25).sum() >= 5:
+        r.update(rank=2, state="매도압력 누적", color=AMBER, reason=f"최근 25봉 중 매도압력 {int(frame.pressure.tail(25).sum())}일")
+    elif bar.pressure:
+        r.update(rank=4, state="매도압력 · 지지 유지", color=AMBER,
+                 reason=f"거래량 직전 20봉 평균의 {bar.vr:.2f}배 · 종가가 50일선 {show(bar.s50)} 위")
+    else:
+        r.update(rank=5, state="50일 지지 유지", color=GREEN, reason=f"종가 {show(bar.c)} ≥ 50일선 {show(bar.s50)}")
+    if r["rank"] >= 4 and r["pivot"] and number(tech.get("buy_zone_high")):
+        distance = (bar.c / r["pivot"] - 1) * 100
+        if bar.c > tech["buy_zone_high"]:
+            r["add"] = f"추격 보류 · 피벗 대비 {distance:+.1f}%"
+        elif bar.pressure:
+            r["add"] = "매도압력 소화 확인"
+        elif tech.get("is_actionable") is True:
+            r["add"] = f"기술적 자리 검토 · 피벗 대비 {distance:+.1f}%"
+        else:
+            r["add"] = f"셋업 대기 · 피벗 대비 {distance:+.1f}%"
+    return r
+
+
+def chart_figure(item, bars):
+    frame = item["frame"].tail(bars)
+    data = frame.to_dict("list")
+    data["d"] = frame.index.tolist()
+    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[.77,.23], vertical_spacing=.04)
+    add_price_traces(fig, data, bars, True, GREEN, RED)
+    missing = frame.o.isna()
+    if missing.any():
+        fig.add_scatter(x=frame.index[missing], y=frame.c[missing], mode="markers", name="종가만 확인", row=1, col=1)
+    fig.add_bar(x=frame.index, y=frame.v, marker_color="#a6b7c9", name="거래량", row=2, col=1)
+    pressure = frame[frame.pressure.fillna(False)]
+    fig.add_scatter(x=pressure.index, y=pressure.v, mode="markers", name="종목 매도압력",
+                    marker=dict(symbol="diamond", size=9, color=AMBER), row=2, col=1)
+    for label, symbol, color in (("매수","triangle-up",GREEN), ("추가매수","square",BLUE), ("매도","triangle-down",RED)):
+        fills = [t for t in item["fills"] if t["label"] == label and t["date"] in frame.index
+                 and number(t.get("unit_price")) and not item.get("split")]
+        if fills:
+            fig.add_scatter(x=[t["date"] for t in fills], y=[t["unit_price"] for t in fills], mode="markers",
+                            name=f"체결 · {label}", customdata=[t["qty"] for t in fills],
+                            hovertemplate="%{x} · %{y:,.2f} × %{customdata}<extra>"+label+"</extra>",
+                            marker=dict(symbol=symbol,size=12,color=color,line=dict(color="white",width=1)), row=1,col=1)
+    # Today's snapshot levels are points on its date only. Never backfill a revised plan.
+    for label, value, color in (("현재 손절", item["position"]["risk"].get("stop"), RED),
+                                ("피벗",item["pivot"],BLUE), ("트레일링",(item["trail"] or {}).get("line"),AMBER)):
+        if number(value) and (label != "현재 손절" or str(item["position"].get("plan_date") or "") <= frame.index[-1]
+                              and not any(t["date"] > frame.index[-1] for t in item["fills"])):
+            fig.add_scatter(x=[frame.index[-1]], y=[value], name=label, mode="markers",
+                            marker=dict(symbol="line-ew",size=15,line=dict(width=3,color=color)),row=1,col=1)
+    fig.update_xaxes(type="category", rangeslider_visible=False, nticks=5)
+    fig.update_layout(height=340, margin=dict(l=4,r=5,t=6,b=0), showlegend=True,
+                      legend=dict(orientation="h",font=dict(size=10),y=-.15),hovermode="closest")
+    return fig
+
+
+def render_fills(fills):
+    with st.expander("현재 사이클 체결 내역"):
+        if fills:
+            st.dataframe([{"체결일": t["date"], "구분": t["label"], "체결가": t.get("unit_price"),
+                           "수량": t["qty"], "체결 후 평단": t.get("after_avg")} for t in fills], hide_index=True)
+        else:
+            st.caption("사이클 체결 근거 미확인")
+
+
+def render(data, held, now, stale, label):
+    source = data.get("close_review") or {}
+    if not held:
+        st.info("원장에서 확인된 보유 종목이 없습니다.")
+        return
+    if not source:
+        st.info("이전 스냅샷입니다. 장 마감 차트는 비공개 포트폴리오를 갱신한 뒤 표시됩니다.")
+    trades = {}
+    for t in (data.get("analytics") or {}).get("trades", []):
+        key = (t["account"], t["market"], t["code"])
+        trades.setdefault(key, []).append(t)
+    items = []
+    for p in held:
+        key = (p["account"], p["market"], p["code"])
+        all_fills = trades.get(key, [])
+        start = all_fills[-1].get("cycle_start") if all_fills else None
+        fills = [dict(t) for t in all_fills if start and t.get("cycle_start") == start]
+        for i,t in enumerate(fills):
+            t["label"] = "매도" if t["side"] == "sell" else "추가매수" if i else "매수"
+        chart = source.get("charts", {}).get(f"{p['market']}/{p['code']}")
+        row = review(p, chart, fills, now, stale, data.get("reconciliation") or {})
+        row["title"] = f"{label(p)} · {p['market']} / {p['account']}"
+        items.append(row)
+    items.sort(key=lambda r: (r["rank"], -(r["returns"][1]-r["returns"][2]) if r["returns"] else 0, r["title"]))
+    st.subheader("마감 점검 순서")
+    st.dataframe([{"종목 · 계좌":r["title"], "보유 판단":r["state"], "근거":r["reason"], "추가매수 위치":r["add"],
+                   "고점 이익 반납(%p)":round(r["returns"][1]-r["returns"][2],1) if r["returns"] and r["returns"][1]>0 else None,
+                   "가격 기준일":r["frame"].index[-1] if r["frame"] is not None else "미확인"} for r in items],
+                 hide_index=True, width="stretch")
+    markets = source.get("markets", {})
+    st.caption("시장 분배일 · 최근 25거래일　" + ("　｜　".join(
+        f"{m} {show(v.get('distribution_days_25d'),0)}일 ({v.get('as_of') or '기준일 미확인'}"
+        + ("" if v.get("regime_quality") == "ok" else " · 자료 점검") + ")"
+        for m,v in markets.items()) or "게시 자료 미확인"))
+    st.subheader("보유 멀티차트")
+    left, right = st.columns([3,1])
+    by_title = {item["title"]: item for item in items}
+    chosen = left.multiselect("비교 종목 · 최대 4개", list(by_title), default=list(by_title)[:2],
+                              max_selections=4, key="portfolio_chart_selection")
+    bars = right.selectbox("기간", [60,120,250],format_func=lambda n:f"{n}거래일", key="portfolio_review_bars")
+    for offset in range(0,len(chosen),2):
+        for col, title in zip(st.columns(2), chosen[offset:offset+2]):
+            r = by_title[title]
+            with col.container(border=True):
+                p, frame = r["position"], r["frame"]
+                st.text(f"{label(p)}　·　{p['currency']}　·　{p['account']}")
+                st.badge(r["state"],color={RED:"red",AMBER:"orange",GREEN:"green"}[r["color"]])
+                st.write(r["reason"])
+                if frame is None:
+                    st.caption("가격 이력 미확인")
+                    render_fills(r["fills"])
+                    continue
+                day = frame.index[-1]
+                ret = r["returns"]
+                st.caption(f"{day} 종가 {show(frame.c.iloc[-1])}　·　{r['add']}")
+                st.plotly_chart(chart_figure(r,bars),width="stretch",key=f"portfolio_review_chart_{title}",config={"displayModeBar":False})
+                if ret:
+                    st.write(f"최고 {ret[1]:+.1f}% ({ret[0]}) → 현재 {ret[2]:+.1f}%"
+                             + (f"　·　이익 반납 {ret[1]-ret[2]:.1f}%p" if ret[1]>0 else ""))
+                else:
+                    st.caption("사이클 최고 수익률·반납폭 미확인")
+                pressure = frame.pressure.tail(25)
+                count = str(int(pressure.sum())) if len(pressure)==25 and pressure.notna().all() else "미확인"
+                st.caption(f"종목 매도압력 {count}일 / 25봉　·　{r.get('rs_label','지수 대비 RS')} "
+                           + " / ".join(show(x,1) for x in (r.get("rs") or [None]))+"%p")
+                risk = p["risk"]
+                st.caption(f"손절 {show(risk.get('stop'))} ({'평단 기준 기본값' if risk.get('default') else '매수 일지 '+str(p.get('plan_date') or '날짜 미확인')})"
+                           + f"　·　목표 {show(risk.get('target'))}　·　피벗 {show(r['pivot'])}")
+                if r["fills"] and not r.get("split"):
+                    shown = sum(t["date"] in frame.tail(bars).index and bool(number(t.get("unit_price"))) for t in r["fills"])
+                    if shown < len(r["fills"]):
+                        st.caption(f"차트에 표시한 체결 {shown}/{len(r['fills'])}건 · 전체 기록은 아래 내역에서 확인")
+                if r["patterns"]:
+                    st.caption(" · ".join(r["patterns"]))
+                render_fills(r["fills"])
+    with st.expander("판독 기준과 자료 범위"):
+        st.caption(f"트레일링 설정 {source.get('trail_rule', '미확인')} · 확인 {source.get('trail_confirm', '미확인')}봉 (샹들리에는 1봉). 미산정 값은 차트에서 생략합니다.")
+        st.write("오닐의 가격·거래량 관점에서 종가가 1% 이상 하락하고 거래량이 전일 및 직전 20봉 평균을 모두 넘은 날을 거래량 패널에 표시합니다. 지수 분배일은 시장 게시본의 별도 집계입니다.")
+        st.write("미너비니의 추세·베이스 관점으로 50일 지지와 사전에 형성된 피벗까지의 거리를 따로 봅니다. 라이언의 돌파 후 수급 관점에서 눌림 때 거래량과 지지 회복을 함께 확인합니다.")
+        st.write("삼각형·사각형은 원장 체결가입니다. 현재 손절·피벗·트레일링 값은 마지막 날짜에만 표시합니다. 최고·현재 수익률은 보유 기간 매일의 종가와 당일 평단 기준이며 수수료·실현손익을 제외합니다. 일봉은 Yahoo, 보유 수량은 원장의 기존 정수 체결 정책을 따릅니다.")

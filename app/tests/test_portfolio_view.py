@@ -252,3 +252,52 @@ def test_closed_only_snapshot_renders_history_and_inventory_warning(monkeypatch)
     assert any('Flat Company (FLAT)' in table.get('종목', []).values for table in tables if '종목' in table)
     assert any('fractional_excluded' in str(table.values) for table in tables)
 
+
+
+def test_holdings_route_requires_authorization_before_every_read(cloud_secrets, monkeypatch):
+    import app
+    cloud_secrets.update(HOLDINGS_REVIEW_ENABLED=True, PORTFOLIO_ALLOWED_EMAILS=['user@example.com'])
+    monkeypatch.setattr(app, 'get_source', lambda: pytest.fail('holdings requested market bundle'))
+    monkeypatch.setattr(view, 'read_snapshot', lambda: pytest.fail('unauthorized private I/O'))
+    at = AppTest.from_file(str(Path(__file__).resolve().parents[1]/'app.py'))
+    at.session_state['main_page'] = view.HOLDINGS_PAGE
+    at.run()
+    assert not at.exception and any('로그인' in m.value for m in at.info)
+
+
+def test_review_differentiates_pressure_support_and_confirmed_break():
+    import holdings_review as h
+    import pandas as pd
+    day = pd.Timestamp('2026-11-30')
+    dates = pd.bdate_range(end=day, periods=252).strftime('%Y-%m-%d').tolist()
+    def sample(last, broken):
+        c = [100.] * 249 + [125.,122.,last]
+        chart = dict(d=dates,c=c,o=c,h=c,l=c,v=[100.]*251+[155.],next_close='2026-12-01T21:05Z')
+        fills = [dict(date=dates[-10],side='buy',qty=1,unit_price=100,after_avg=100,label='매수')]
+        pos = dict(risk=dict(stop=85,status='ok'), diagnostic=dict(as_of=dates[-1],advanced_status='computed',
+                   pivot_price=105,buy_zone_high=110.25,pivot_inputs_as_of=dates[-2],volume_observed=True),
+                   review_trail=dict(rule='ma50',line=101,below=2 if broken else 0,broken=broken))
+        return chart, pos, fills
+    def read(chart, pos, fills):
+        return h.review(pos, chart, fills, pd.Timestamp('2026-12-01T13:00Z'), False, dict(status='checked',mismatch_count=0))
+    chart, pos, fills = sample(119,False)
+    r = read(chart,pos,fills)
+    assert r['state']=='매도압력 · 지지 유지' and '추격 보류' in r['add']
+    assert r['returns'][1:] == pytest.approx((25,19))
+    old = h.series(chart)
+    chart['c'][-1] = 86
+    assert old.pressure.iloc[:-1].equals(h.series(chart).pressure.iloc[:-1])
+    chart,pos,fills = sample(91,True)
+    weaker = read(chart,pos,fills)
+    assert weaker['rank'] < r['rank'] and weaker['state']=='비중축소 검토'
+    figure = h.chart_figure(weaker,60)
+    assert list(next(x for x in figure.data if x.name=='현재 손절').x)==[dates[-1]]
+    assert not any(x.name=='체결 · 매도' for x in figure.data)
+    chart['v'][-1]=None
+    pos['review_trail']=None
+    assert read(chart,pos,fills)['state']=='자료 확인'
+    chart['splits']=[dates[-5]]
+    assert read(chart,pos,fills)['returns'] is None
+    chart['splits']=[]
+    chart['next_close']='2026-11-30T21:05Z'
+    assert '갱신 필요' in read(chart,pos,fills)['reason']
