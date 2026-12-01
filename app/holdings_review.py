@@ -35,6 +35,7 @@ def series(chart):
     # Same dated rule as compute_features.dist_days_25d, with an explicit unknown state.
     frame["pressure"] = ((frame.c.pct_change() <= -.01) & (frame.v > frame.v.shift()) &
                          (frame.v > prev_volume)).astype("boolean").where(frame.vr.notna())
+    frame["blue_dot"] = pd.array(chart.get("blue_dots", [None] * len(frame)), dtype="boolean")
     return frame
 
 
@@ -61,6 +62,7 @@ def review(position, chart, fills, now, stale, recon):
     tech, risk = position.get("diagnostic", {}), position.get("risk", {})
     advanced = tech.get("as_of") == day and tech.get("advanced_status") == "computed"
     r["trail"] = position.get("review_trail")
+    r["blue_dot_benchmark"] = chart.get("blue_dot_benchmark")
     r["rs"] = chart.get("rs")
     r["rs_label"] = chart.get("rs_label", "지수 대비 RS")
     clean_setup = (advanced and not tech.get("is_stale_price") and len(frame) >= 200 and
@@ -128,12 +130,18 @@ def review(position, chart, fills, now, stale, recon):
     return r
 
 
-def chart_figure(item, bars):
+def chart_figure(item, bars, show_dots=True, compact=False):
     frame = item["frame"].tail(bars)
     data = frame.to_dict("list")
     data["d"] = frame.index.tolist()
     fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[.77,.23], vertical_spacing=.04)
     add_price_traces(fig, data, bars, True, GREEN, RED)
+    if show_dots:
+        dots = frame[frame.blue_dot.fillna(False)]
+        if not dots.empty:
+            fig.add_scatter(x=dots.index, y=dots.c, name="RS 블루닷", mode="markers",
+                            marker=dict(symbol="circle-open", size=10, color="#2474df", line=dict(width=2)),
+                            hovertemplate="%{x} · 종가 %{y:,.2f}<extra>RS 블루닷</extra>", row=1, col=1)
     missing = frame.o.isna()
     if missing.any():
         fig.add_scatter(x=frame.index[missing], y=frame.c[missing], mode="markers", name="종가만 확인", row=1, col=1)
@@ -157,7 +165,7 @@ def chart_figure(item, bars):
             fig.add_scatter(x=[frame.index[-1]], y=[value], name=label, mode="markers",
                             marker=dict(symbol="line-ew",size=15,line=dict(width=3,color=color)),row=1,col=1)
     fig.update_xaxes(type="category", rangeslider_visible=False, nticks=5)
-    fig.update_layout(height=340, margin=dict(l=4,r=5,t=6,b=0), showlegend=True,
+    fig.update_layout(height=340, margin=dict(l=4,r=5,t=6,b=0), showlegend=not compact,
                       legend=dict(orientation="h",font=dict(size=10),y=-.15),hovermode="closest")
     return fig
 
@@ -206,14 +214,15 @@ def render(data, held, now, stale, label):
         + ("" if v.get("regime_quality") == "ok" else " · 자료 점검") + ")"
         for m,v in markets.items()) or "게시 자료 미확인"))
     st.subheader("보유 멀티차트")
-    left, right = st.columns([3,1])
-    by_title = {item["title"]: item for item in items}
-    chosen = left.multiselect("비교 종목 · 최대 4개", list(by_title), default=list(by_title)[:2],
-                              max_selections=4, key="portfolio_chart_selection")
-    bars = right.selectbox("기간", [60,120,250],format_func=lambda n:f"{n}거래일", key="portfolio_review_bars")
-    for offset in range(0,len(chosen),2):
-        for col, title in zip(st.columns(2), chosen[offset:offset+2]):
-            r = by_title[title]
+    layout, period, overlay = st.columns([2,1,1])
+    columns = layout.radio("한 줄당 차트 수 (열 지정)", [1,2,3,4], index=1, horizontal=True, key="portfolio_grid_cols")
+    bars = period.selectbox("기간", [60,120,250], format_func=lambda n:f"{n}거래일", key="portfolio_review_bars")
+    show_dots = overlay.checkbox("RS 블루닷", value=True, key="portfolio_review_blue_dots")
+    if columns >= 3:
+        st.caption("체결 ▲ 매수 · ■ 추가매수 · ▼ 매도　｜　거래량 ◆ 종목 매도압력　｜　파란 원 RS 블루닷")
+    for offset in range(0, len(items), columns):
+        for col, r in zip(st.columns(columns), items[offset:offset+columns]):
+            title = r["title"]
             with col.container(border=True):
                 p, frame = r["position"], r["frame"]
                 st.text(f"{label(p)}　·　{p['currency']}　·　{p['account']}")
@@ -226,7 +235,7 @@ def render(data, held, now, stale, label):
                 day = frame.index[-1]
                 ret = r["returns"]
                 st.caption(f"{day} 종가 {show(frame.c.iloc[-1])}　·　{r['add']}")
-                st.plotly_chart(chart_figure(r,bars),width="stretch",key=f"portfolio_review_chart_{title}",config={"displayModeBar":False})
+                st.plotly_chart(chart_figure(r, bars, show_dots, compact=columns >= 3),width="stretch",key=f"portfolio_review_chart_{title}",config={"displayModeBar":False})
                 if ret:
                     st.write(f"최고 {ret[1]:+.1f}% ({ret[0]}) → 현재 {ret[2]:+.1f}%"
                              + (f"　·　이익 반납 {ret[1]-ret[2]:.1f}%p" if ret[1]>0 else ""))
@@ -243,11 +252,18 @@ def render(data, held, now, stale, label):
                     shown = sum(t["date"] in frame.tail(bars).index and bool(number(t.get("unit_price"))) for t in r["fills"])
                     if shown < len(r["fills"]):
                         st.caption(f"차트에 표시한 체결 {shown}/{len(r['fills'])}건 · 전체 기록은 아래 내역에서 확인")
+                if show_dots:
+                    known = frame.blue_dot.tail(bars)
+                    last_dot = known.iloc[-1]
+                    status = "미확인" if pd.isna(last_dot) else "발생" if last_dot else "없음"
+                    st.caption(f"RS 블루닷 기준일 {status} · 기간 중 {int(known.sum())}봉 · 판정 가능 {known.count()}/{len(known)}봉"
+                               + (f" · 비교 {r['blue_dot_benchmark']}" if r.get("blue_dot_benchmark") else " · 지수 미확인"))
                 if r["patterns"]:
                     st.caption(" · ".join(r["patterns"]))
                 render_fills(r["fills"])
     with st.expander("판독 기준과 자료 범위"):
         st.caption(f"트레일링 설정 {source.get('trail_rule', '미확인')} · 확인 {source.get('trail_confirm', '미확인')}봉 (샹들리에는 1봉). 미산정 값은 차트에서 생략합니다.")
         st.write("오닐의 가격·거래량 관점에서 종가가 1% 이상 하락하고 거래량이 전일 및 직전 20봉 평균을 모두 넘은 날을 거래량 패널에 표시합니다. 지수 분배일은 시장 게시본의 별도 집계입니다.")
+        st.write("블루닷은 동일 거래일의 종목 종가 ÷ 지수 종가가 최근 최대 252봉 고점의 99.5% 이상이고 종가는 같은 기간 고점보다 2% 이상 낮은 날입니다. 최소 180개 연속 비교봉이 필요합니다.")
         st.write("미너비니의 추세·베이스 관점으로 50일 지지와 사전에 형성된 피벗까지의 거리를 따로 봅니다. 라이언의 돌파 후 수급 관점에서 눌림 때 거래량과 지지 회복을 함께 확인합니다.")
         st.write("삼각형·사각형은 원장 체결가입니다. 현재 손절·피벗·트레일링 값은 마지막 날짜에만 표시합니다. 최고·현재 수익률은 보유 기간 매일의 종가와 당일 평단 기준이며 수수료·실현손익을 제외합니다. 일봉은 Yahoo, 보유 수량은 원장의 기존 정수 체결 정책을 따릅니다.")

@@ -482,3 +482,20 @@ def test_open_cycle_fills_keep_execution_price_and_cost_at_each_trade():
     assert [t["unit_price"] for t in group] == [100,120,130]
     assert [t["after_avg"] for t in group] == [100,110,110]
     assert {t["cycle_start"] for t in group} == {"2026-10-01"}
+
+
+
+def test_review_blue_dot_agrees_with_screener_and_never_uses_future_prices():
+    from watchlist import trend_watchlist as w
+    dates = pd.bdate_range("2025-01-01", periods=252)
+    close = [100.] * 240 + [96.] * 12
+    stock = pd.DataFrame(dict(Close=close, High=101., Low=94., Open=98., Volume=10000.), index=dates)
+    benchmark = pd.DataFrame(dict(Close=[100.] * 240 + [90.] * 12), index=dates)
+    chart = dict(c=close, d=dates.strftime("%Y-%m-%d").tolist())
+    dots = engine.review_blue_dots(chart, benchmark.Close, w)
+    assert dots[:179] == [None] * 179 and dots[220] is False and dots[-1] is True
+    assert w.compute_features(stock, benchmark, w.load_config())["rs_blue_dot"] is True
+    benchmark.iloc[-1, 0] = 150.
+    updated = engine.review_blue_dots(chart, benchmark.Close, w)
+    assert updated[:-1] == dots[:-1] and updated[-1] is False
+    assert engine.review_blue_dots(chart, benchmark.Close.drop(dates[200]), w)[-1] is None

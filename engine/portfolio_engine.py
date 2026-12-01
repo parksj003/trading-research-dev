@@ -529,3 +529,16 @@ def review_history(hist, market, now, watchlist):
         chart[key] = hist[col].where(raw).tolist()
     chart["v"] = hist["Volume"].where(hist["Volume"].gt(0)).tolist()
     return chart
+
+
+
+def review_blue_dots(chart, benchmark, watchlist):
+    """Require observed benchmark closes on the same sessions, with no forward fill."""
+    close = pd.Series(chart["c"], index=pd.to_datetime(chart["d"]))
+    other = benchmark.reindex(close.index)
+    relative = close / other.where(other.gt(0) & other.map(lambda v: pd.notna(v) and math.isfinite(v)))
+    recent = relative.rolling(252, min_periods=180)
+    # All available trailing sessions (up to 252) must have matched observations.
+    eligible = recent.count().eq(close.rolling(252, min_periods=180).count()) & recent.max().notna()
+    _, dots = watchlist.rs_high_flags(relative, recent.max(), close / close.rolling(252, min_periods=180).max() - 1)
+    return [bool(dot) if known else None for dot, known in zip(dots, eligible)]

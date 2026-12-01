@@ -3972,6 +3972,9 @@ def save_portfolio_snapshot(repo, now, context=None, *, apply=True):
                     quotes[(market, code)] = {"price": chart["c"][-1], "as_of": chart["d"][-1], "source": "Yahoo daily"}
             if benchmark not in bench_cache:
                 bench_cache[benchmark] = frame(fetch_yf_candles(benchmark), market)
+            if chart and not bench_cache[benchmark].empty:
+                chart["blue_dots"] = portfolio.review_blue_dots(chart, bench_cache[benchmark]["Close"], watchlist)
+                chart["blue_dot_benchmark"] = benchmark
             if chart and LIMITS["holdings_rs"]:
                 bench = bench_cache[benchmark]
                 bdates = bench.index.strftime("%Y-%m-%d").tolist() if not bench.empty else []

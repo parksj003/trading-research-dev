@@ -301,3 +301,25 @@ def test_review_differentiates_pressure_support_and_confirmed_break():
     chart['splits']=[]
     chart['next_close']='2026-11-30T21:05Z'
     assert '갱신 필요' in read(chart,pos,fills)['reason']
+
+
+
+def test_holdings_grid_always_shows_all_charts_when_columns_change():
+    from datetime import datetime, timezone
+    import pandas as pd
+    dates = pd.bdate_range("2026-01-01", periods=60).strftime("%Y-%m-%d").tolist()
+    prices = [100.] * len(dates)
+    chart = dict(d=dates,c=prices,o=prices,h=prices,l=prices,v=prices,blue_dots=[None]*59+[True])
+    positions = [dict(account="demo",market="US",currency="USD",code=f"SIM{i}",risk={}) for i in range(7)]
+    data = dict(close_review=dict(charts={f"US/{p['code']}":chart for p in positions}))
+    at = AppTest.from_string("import holdings_review as h\nfrom datetime import datetime,timezone\n"
+        + f"h.render({data!r},{positions!r},datetime.now(timezone.utc),False,lambda p:p['code'])", default_timeout=20).run()
+    assert not at.exception and len(at.get("plotly_chart")) == 7
+    for n in (4, 1):
+        at.radio(key="portfolio_grid_cols").set_value(n).run()
+        assert not at.exception and len(at.get("plotly_chart")) == 7
+    def traces():
+        return [t["name"] for t in json.loads(at.get("plotly_chart")[0].proto.spec)["data"]]
+    assert "RS 블루닷" in traces()
+    at.checkbox(key="portfolio_review_blue_dots").uncheck().run()
+    assert "RS 블루닷" not in traces()
