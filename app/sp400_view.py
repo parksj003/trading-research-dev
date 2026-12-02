@@ -80,7 +80,8 @@ def sector_view(scan, power_scale):
             labels=sectors.sector, parents=[""] * len(sectors), values=sectors.univ_total,
             customdata=sectors[details].to_numpy(), hovertemplate=tooltip,
             marker=dict(colors=sectors.sector_power, **color), textinfo="label",
-            tiling=dict(pad=2)))
+            pathbar=dict(visible=False), tiling=dict(pad=2)))
+        fig.update_layout(uniformtext=dict(minsize=11, mode="hide"))
         height = 445
     fig.update_layout(height=height, margin=dict(l=6, r=6, t=8, b=8))
     st.plotly_chart(fig, width="stretch", key="sp400_sector_chart")
