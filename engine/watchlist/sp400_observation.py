@@ -136,6 +136,45 @@ def refresh(rows, histories, target):
     return result
 
 
+def candidate_charts(rows, histories, previous):
+    """Use only the worker's already confirmed inputs, bounded to one grid of candidates."""
+    charts = {}
+    fields = {"o": "Open", "h": "High", "l": "Low", "c": "Close", "v": "Volume"}
+    for row in rows:
+        ticker, day = row["ticker"], row["as_of"]
+        h = histories.get(ticker)
+        old = previous.get(ticker, {})
+        if old.get("d") and old["d"][-1] == day and old["c"][-1] == round(row["last_close"], 6):
+            charts[ticker] = old
+        if h is None or h.empty or not set(fields.values()).issubset(h.columns):
+            continue
+        confirmed = h.loc[:day]
+        if "_session_confirmed" not in confirmed:
+            continue
+        confirmed = confirmed.loc[confirmed["_session_confirmed"].eq(True)]
+        tail = confirmed.tail(130)
+        if tail.empty or latest_price(tail) != (day, row["last_close"]):
+            continue
+        prices = tail[list(fields.values())].apply(pd.to_numeric, errors="coerce")
+        valid = (prices.notna().all(axis=1) & prices.lt(math.inf).all(axis=1)
+                 & prices.Low.gt(0) & prices.Volume.ge(0)
+                 & prices.High.ge(prices[["Open", "Close"]].max(axis=1))
+                 & prices.Low.le(prices[["Open", "Close"]].min(axis=1)))
+        if "_raw_ohlc_valid" in tail:
+            valid &= tail["_raw_ohlc_valid"].eq(True)
+        if not valid.all():
+            # Only show the contiguous suffix after an invalid source candle.
+            prices = prices.loc[prices.index > valid[~valid].index[-1]]
+        if len(prices) < 2:
+            continue
+        chart = {key: prices[col].tolist() for key, col in fields.items()}
+        chart["d"] = prices.index.strftime("%Y-%m-%d").tolist()
+        for window in (20, 50, 200):
+            chart[f"s{window}"] = pd.to_numeric(confirmed.Close, errors="coerce").rolling(window).mean().loc[prices.index].tolist()
+        charts[ticker] = chart
+    return charts
+
+
 def observe(directory, enabled, now, cfg, prices, get_members=constituents):
     path = directory / "latest.json"
     if not enabled:
@@ -194,6 +233,7 @@ def observe(directory, enabled, now, cfg, prices, get_members=constituents):
         rows = refresh(rows, {}, target)
     if doc["status"] == "ok" and (doc["membership"].get("stale") or any(r["stale"] for r in rows)):
         doc["status"] = "stale"
+    doc["charts"] = candidate_charts(rows, histories, previous.get("charts", {}))
     doc["candidates"] = rows
     doc["price_as_of"] = max((r["as_of"] for r in rows), default=None)
     doc = core._json_safe(doc)
