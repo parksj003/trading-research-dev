@@ -357,7 +357,14 @@ def test_price_drawdown_and_cost_change_are_separate_in_the_grid():
     table = at.dataframe[0].value
     assert table["종목 · 계좌"].tolist() == ["DROP · US / demo", "ADD · US / demo"]
     assert table["보유 중 최고 종가 대비(%)"].tolist() == [-20.,0.]
-    labels = [item.value for item in at.caption]
+    summaries = [m.value for m in at.markdown if m.value.startswith("보유 중 최고 종가 대비 **")]
+    assert len(summaries) == 2
+    assert "**-20.0%**" in summaries[0] and "**-4.0%**" in summaries[0]
+    assert "**0.0%**" in summaries[1] and "**+9.1%**" in summaries[1]
+    guide, *details = at.expander
+    assert "◆ 25봉" in guide.label and all(not e.proto.expanded for e in at.expander)
+    assert len(details) == 2 and all(e.dataframe for e in details)
+    labels = [item.value for e in details for item in e.caption]
     assert any("최고 +20.0%" in t and "현재 +9.1% (평단 110.00)" in t for t in labels)
     assert any("최고 +20.0%" in t and "현재 -4.0% (평단 100.00)" in t for t in labels)
     assert sum("◆ 워치리스트 매도압력 1일 / 25봉" in t for t in labels) == 2
