@@ -268,7 +268,9 @@ def render(data, held, now, stale, label):
                 drawdown = r["price_from_peak_pct"]
                 price_text = f"{drawdown:.1f}%" if drawdown is not None else "미확인"
                 return_text = f"{ret.current_pct:+.1f}%" if ret else "미확인"
-                st.markdown(f"보유 중 최고 종가 대비 **{price_text}**　·　평단 기준 수익률 **{return_text}**")
+                with st.container(horizontal=True, gap="small"):
+                    st.markdown(f"보유 중 최고 종가 대비 **{price_text}**", width="content")
+                    st.markdown(f"평단 기준 수익률 **{return_text}**", width="content")
                 with st.expander("판단 근거와 체결 내역"):
                     if drawdown is not None:
                         st.caption(f"보유 중 최고 종가 {show(r['peak_close'])} ({r['peak_close_day']}) → 현재 {show(frame.c.iloc[-1])}")
