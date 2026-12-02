@@ -266,3 +266,22 @@ def test_partial_full_scan_keeps_ranks_and_individual_price_dates(tmp_path, miss
     assert row["as_of"] == (daily["price_as_of"] if missing == "LOW" else report["session"])
     assert row["stale"] == (missing == "LOW")
     assert run("2025-11-26") == report and len(prices.calls) == 3
+
+
+def test_chart_history_uses_only_confirmed_bars_and_matches_price():
+    day = "2025-11-24"
+    history = bars(day)
+    history["_raw_ohlc_valid"] = True
+    row = dict(ticker="SYN", as_of=day, last_close=history.Close.iloc[-1])
+    charts = observation.candidate_charts([row], {"SYN": history}, {})
+    chart = charts["SYN"]
+    assert len(chart["d"]) == 130 and chart["d"][-1] == day
+    assert chart["s200"][-1] == pytest.approx(history.Close.tail(200).mean())
+    assert chart["v"][-1] == history.Volume.iloc[-1]
+    previous = core._json_safe(charts)
+    assert observation.candidate_charts([row], {}, previous) == previous
+    assert not observation.candidate_charts([dict(row, as_of="2025-11-25")], {}, previous)
+    history.iloc[-4, history.columns.get_loc("_raw_ohlc_valid")] = False
+    assert len(observation.candidate_charts([row], {"SYN": history}, {})["SYN"]["d"]) == 3
+    history.iloc[-1, history.columns.get_loc("_session_confirmed")] = False
+    assert not observation.candidate_charts([row], {"SYN": history}, {})

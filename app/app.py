@@ -3772,7 +3772,8 @@ def main() -> None:
             st.info("관찰 데이터 소스가 설정되지 않았습니다.")
             return
         key = json.dumps({k: v for k, v in source.items() if k != "token"}, sort_keys=True)
-        sp400_view.render(lambda rel: fetch_file(key, "sp400-observation-v1", rel, source))
+        sp400_view.render(lambda rel: fetch_file(key, "sp400-observation-v1", rel, source),
+                          candle=candle_chart, power_scale=SOFT_POWER_SCALE)
         return
 
     if selected_page == MANUAL_PAGE:

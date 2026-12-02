@@ -5,6 +5,7 @@ import math
 
 import exchange_calendars as xc
 import pandas as pd
+import plotly.graph_objects as go
 import streamlit as st
 
 PAGE = "S&P 400 관찰"
@@ -51,7 +52,90 @@ def latest_closed(now):
     return session.date().isoformat()
 
 
-def render(read, now=None):
+def sector_view(scan, power_scale):
+    sectors = pd.DataFrame(scan["sectors"])
+    if sectors.empty:
+        st.info("이 탐색일에 게시된 섹터가 없습니다.")
+        return
+    sectors = sectors.sort_values("sub_rank")
+    mode = st.radio("섹터 보기", ["강도 순위", "트리맵"], horizontal=True, key="sp400_sector_mode")
+    color = dict(colorscale=power_scale, cmin=35, cmax=88)
+    tooltip = ("%{customdata[0]}<br>강도 %{customdata[1]:.1f} · %{customdata[2]}위"
+               "<br>RS 모집단 %{customdata[3]}개 · 기술 통과 %{customdata[4]}개<extra></extra>")
+    details = ["sector", "sector_power", "sub_rank", "univ_total", "passed_cnt"]
+    if mode == "강도 순위":
+        top = sectors.head(10).iloc[::-1]
+        fig = go.Figure(go.Bar(
+            x=top.sector_power, y=top.sub_rank.astype(str), orientation="h",
+            text=[f"{power:.1f}  {sector}" for power, sector in zip(top.sector_power, top.sector)],
+            textposition="inside", insidetextanchor="start",
+            marker=dict(color=top.sector_power, **color), customdata=top[details].to_numpy(),
+            hovertemplate=tooltip))
+        fig.update_xaxes(range=[0, 100], title="섹터 강도", fixedrange=True)
+        fig.update_yaxes(type="category", ticksuffix="위", fixedrange=True)
+        height = max(180, len(top) * 33 + 60)
+    else:
+        st.caption("면적은 섹터별 RS 모집단 크기, 색은 섹터 강도입니다.")
+        fig = go.Figure(go.Treemap(
+            labels=sectors.sector, parents=[""] * len(sectors), values=sectors.univ_total,
+            customdata=sectors[details].to_numpy(), hovertemplate=tooltip,
+            marker=dict(colors=sectors.sector_power, **color), textinfo="label",
+            tiling=dict(pad=2)))
+        height = 445
+    fig.update_layout(height=height, margin=dict(l=6, r=6, t=8, b=8))
+    st.plotly_chart(fig, width="stretch", key="sp400_sector_chart")
+    with st.expander(f"전체 섹터 순위 · {len(sectors)}개"):
+        st.dataframe(sectors.rename(columns={"sub_rank": "순위", "sector": "섹터",
+                     "sector_power": "강도", "univ_total": "RS 모집단", "passed_cnt": "기술 통과"}),
+                     hide_index=True, width="stretch")
+
+
+def candidate_grid(doc, expected, candle):
+    rows = doc["candidates"]
+    if not rows:
+        st.info("추적 후보가 없습니다.")
+        return
+    sectors = sorted({r["sector"] for r in rows})
+    selected = st.selectbox("후보 섹터", ["전체", *sectors], key="sp400_candidate_sector")
+    filtered = [r for r in rows if selected == "전체" or r["sector"] == selected]
+    charts = doc.get("charts") or {}
+    bars = 80
+    if charts:
+        bars = st.radio("표시 기간", [20, 45, 80, 130], index=2, format_func=lambda n: f"{n}봉",
+                        horizontal=True, key="sp400_chart_bars")
+        st.caption("수정 일봉 · 거래량 · 이동평균 20일(파랑), 50일(주황), 200일(보라)")
+    pages = math.ceil(len(filtered) / 4)
+    page = st.selectbox("후보 페이지", range(pages),
+                        format_func=lambda i: f"{4*i+1}–{min(4*i+4,len(filtered))} / {len(filtered)}",
+                        key="sp400_grid_page") if pages > 1 else 0
+    if not charts:
+        st.info("이 게시본에는 후보 일봉 차트가 없습니다.")
+    for i, row in enumerate(filtered[page*4:page*4+4]):
+        if i % 2 == 0:
+            columns = st.columns(2)
+        with columns[i % 2].container(border=True):
+            st.markdown(f"**{row['ticker']}** · {row['name']}")
+            st.caption(row["sector"])
+            stale = " · 가격 지연" if row["as_of"] < expected else ""
+            st.text(f"RS {row['rs_score']:.1f} · 분석 {doc['scan']['full_scan_date']}\n"
+                    f"${row['last_close']:,.2f} · 가격 {row['as_of']}{stale}")
+            chart = charts.get(row["ticker"])
+            if chart and candle and isinstance(chart, dict):
+                dates = chart.get("d")
+                if (isinstance(dates, list) and dates and dates[-1] == row["as_of"]
+                        and all(isinstance(chart.get(k), list) and len(chart[k]) == len(dates)
+                                for k in ("o", "h", "l", "c", "v"))
+                        and chart["c"][-1] == row["last_close"]):
+                    if len(dates) < bars:
+                        st.caption(f"확정 일봉 {len(dates)}개 표시")
+                    st.plotly_chart(candle(chart, "US", bars=bars, compact=True),
+                                    width="stretch", theme=None, key=f"sp400_candle_{row['ticker']}")
+                    continue
+            if charts:
+                st.caption("가격 기준일에 맞는 확정 일봉 차트가 없습니다.")
+
+
+def render(read, now=None, *, candle=None, power_scale="Teal"):
     st.header(PAGE)
     st.caption("중형주 관찰 전용 · RS는 이 트랙 안의 백분위입니다. 공식 성과·매수 알림·배분에서 제외합니다.")
     try:
@@ -84,19 +168,21 @@ def render(read, now=None):
         st.write(f"전체 탐색일 **{scan['full_scan_date']}** · 후보 최근 가격 기준일 **{doc['price_as_of'] or '없음'}**")
         st.caption(f"RS·국면·Breadth·섹터 분석 기준일 {scan['full_scan_date']}")
         b = scan["breadth"]
-        st.write(f"**{scan['benchmark']} 국면** {scan['regime']['signal_light']} · "
-                 f"**Breadth 커버리지** {b['breadth_valid_count']}/{b['breadth_total']} ({b['breadth_coverage_pct']}%)")
-        st.caption(f"국면 품질 {scan['regime']['regime_quality']} · Breadth {b['breadth_status']}")
-        st.subheader("관찰 후보")
-        if not doc["candidates"]:
-            st.write("추적 후보가 없습니다.")
-        for r in doc["candidates"]:
-            freshness = " · 가격 지연" if r["as_of"] < expected else ""
-            st.text(f"{r['ticker']}  {r['name']}\n{r['sector']} · RS {r['rs_score']:.1f} · "
-                    f"분석 {scan['full_scan_date']}\n${r['last_close']:,.2f} · 가격 {r['as_of']}{freshness}")
-        st.subheader("섹터 강도")
-        st.dataframe(pd.DataFrame(scan["sectors"]).rename(columns={"sub_rank": "순위", "sector": "섹터",
-                     "sector_power": "강도", "univ_total": "표본", "passed_cnt": "통과"}), hide_index=True)
+        regime, coverage, count = st.columns(3)
+        regime.metric(f"{scan['benchmark']} 국면", scan["regime"].get("regime") or scan["regime"]["signal_light"], border=True)
+        coverage.metric("Breadth 커버리지", f"{b['breadth_coverage_pct']}%",
+                        help=f"유효 {b['breadth_valid_count']} / 구성종목 {b['breadth_total']}", border=True)
+        count.metric("추적 후보", f"{len(doc['candidates'])}개", border=True)
+        st.caption(f"국면 품질 {scan['regime']['regime_quality']} · Breadth {b['breadth_status']} "
+                   f"({b['breadth_valid_count']}/{b['breadth_total']})")
+        panel = st.radio("SP400 화면", ["주도 섹터", "후보 멀티차트", "탐색 요약"], horizontal=True,
+                         key="sp400_panel", label_visibility="collapsed")
+        if panel == "주도 섹터":
+            sector_view(scan, power_scale)
+            return
+        if panel == "후보 멀티차트":
+            candidate_grid(doc, expected, candle)
+            return
         with st.expander("후보·탈락 요약", expanded=True):
             st.write(" → ".join(f"{label} {scan['stages'][key]}" for key, label in STAGES.items()))
             for reason, count in scan["rejection_reasons"].items():
