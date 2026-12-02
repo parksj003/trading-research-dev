@@ -3756,11 +3756,15 @@ def main() -> None:
         st.rerun()
 
     page_labels = ["🧭 1. 국면·나침반", "🏭 2. 주도 섹터", "🎯 3. 전술·멀티차트", "🧪 4. 실전 검증", "ℹ️ 5. 데이터", MANUAL_PAGE, sp400_view.PAGE]
-    # Retire the private menu even when its old Cloud Secrets remain configured.
-    # Reset sessions that were displaying it before this deployment.
-    if st.session_state.get("main_page") == "💼 내 포트폴리오":
+    if str(portfolio_view.setting("HOLDINGS_REVIEW_ENABLED", "")).strip().lower() == "true":
+        page_labels.append(portfolio_view.HOLDINGS_PAGE)
+    if st.session_state.get("main_page") and st.session_state["main_page"] not in page_labels:
         st.session_state["main_page"] = page_labels[0]
     selected_page = st.radio("분석 화면", page_labels, horizontal=True, label_visibility="collapsed", key="main_page")
+
+    if selected_page == portfolio_view.HOLDINGS_PAGE:
+        portfolio_view.render(close_review=True)
+        return
 
     if selected_page == sp400_view.PAGE:
         source = get_source()

@@ -252,3 +252,112 @@ def test_closed_only_snapshot_renders_history_and_inventory_warning(monkeypatch)
     assert any('Flat Company (FLAT)' in table.get('종목', []).values for table in tables if '종목' in table)
     assert any('fractional_excluded' in str(table.values) for table in tables)
 
+
+
+def test_holdings_route_requires_authorization_before_every_read(cloud_secrets, monkeypatch):
+    import app
+    cloud_secrets.update(HOLDINGS_REVIEW_ENABLED=True, PORTFOLIO_ALLOWED_EMAILS=['user@example.com'])
+    monkeypatch.setattr(app, 'get_source', lambda: pytest.fail('holdings requested market bundle'))
+    monkeypatch.setattr(view, 'read_snapshot', lambda: pytest.fail('unauthorized private I/O'))
+    at = AppTest.from_file(str(Path(__file__).resolve().parents[1]/'app.py'))
+    at.session_state['main_page'] = view.HOLDINGS_PAGE
+    at.run()
+    assert not at.exception and any('로그인' in m.value for m in at.info)
+
+
+def test_review_differentiates_pressure_support_and_confirmed_break():
+    import holdings_review as h
+    import pandas as pd
+    day = pd.Timestamp('2026-11-30')
+    dates = pd.bdate_range(end=day, periods=252).strftime('%Y-%m-%d').tolist()
+    def sample(last, broken):
+        c = [100.] * 249 + [125.,122.,last]
+        chart = dict(d=dates,c=c,o=c,h=c,l=c,v=[100.]*251+[155.],next_close='2026-12-01T21:05Z')
+        fills = [dict(date=dates[-10],side='buy',qty=1,unit_price=100,after_avg=100,label='매수')]
+        pos = dict(risk=dict(stop=85,status='ok'), diagnostic=dict(as_of=dates[-1],advanced_status='computed',
+                   pivot_price=105,buy_zone_high=110.25,pivot_inputs_as_of=dates[-2],volume_observed=True),
+                   review_trail=dict(rule='ma50',line=101,below=2 if broken else 0,broken=broken))
+        return chart, pos, fills
+    def read(chart, pos, fills):
+        return h.review(pos, chart, fills, pd.Timestamp('2026-12-01T13:00Z'), False, dict(status='checked',mismatch_count=0))
+    chart, pos, fills = sample(119,False)
+    r = read(chart,pos,fills)
+    assert r['state']=='매도압력 · 지지 유지' and '추격 보류' in r['add']
+    assert (r['returns'].peak_pct, r['returns'].current_pct) == pytest.approx((25,19))
+    old = h.series(chart)
+    chart['c'][-1] = 86
+    assert old.pressure.iloc[:-1].equals(h.series(chart).pressure.iloc[:-1])
+    chart,pos,fills = sample(91,True)
+    weaker = read(chart,pos,fills)
+    assert weaker['rank'] < r['rank'] and weaker['state']=='비중축소 검토'
+    figure = h.chart_figure(weaker,60)
+    assert list(next(x for x in figure.data if x.name=='현재 손절').x)==[dates[-1]]
+    assert not any(x.name=='체결 · 매도' for x in figure.data)
+    chart['v'][-1]=None
+    pos['review_trail']=None
+    assert read(chart,pos,fills)['state']=='자료 확인'
+    chart['splits']=[dates[-5]]
+    assert read(chart,pos,fills)['returns'] is None
+    chart['splits']=[]
+    chart['next_close']='2026-11-30T21:05Z'
+    assert '갱신 필요' in read(chart,pos,fills)['reason']
+
+
+
+def test_holdings_grid_always_shows_all_charts_when_columns_change():
+    from datetime import datetime, timezone
+    import pandas as pd
+    dates = pd.bdate_range("2026-01-01", periods=60).strftime("%Y-%m-%d").tolist()
+    prices = [100.] * len(dates)
+    chart = dict(d=dates,c=prices,o=prices,h=prices,l=prices,v=prices,blue_dots=[None]*59+[True])
+    positions = [dict(account="demo",market="US",currency="USD",code=f"SIM{i}",risk={}) for i in range(7)]
+    data = dict(close_review=dict(charts={f"US/{p['code']}":chart for p in positions}))
+    at = AppTest.from_string("import holdings_review as h\nfrom datetime import datetime,timezone\n"
+        + f"h.render({data!r},{positions!r},datetime.now(timezone.utc),False,lambda p:p['code'])", default_timeout=20).run()
+    assert not at.exception and len(at.get("plotly_chart")) == 7
+    for n in (4, 1):
+        at.radio(key="portfolio_grid_cols").set_value(n).run()
+        assert not at.exception and len(at.get("plotly_chart")) == 7
+    def traces():
+        return [t["name"] for t in json.loads(at.get("plotly_chart")[0].proto.spec)["data"]]
+    assert "RS 블루닷" in traces()
+    at.checkbox(key="portfolio_review_blue_dots").uncheck().run()
+    assert "RS 블루닷" not in traces()
+
+
+def test_price_drawdown_and_cost_change_are_separate_in_the_grid():
+    import holdings_review as h
+    import pandas as pd
+
+    dates = pd.bdate_range(end="2026-11-30", periods=60).strftime("%Y-%m-%d").tolist()
+    charts, positions, trades = {}, [], []
+    for code, last in (("ADD",120.), ("DROP",96.)):
+        # The 150 pre-entry close is outside the current cycle.
+        close = [90.] * 60
+        close[0], close[-7:] = 150., [100.,98.,105.,120.,120.,120.,last]
+        volume = [100.] * 60
+        volume[-6] = 200.
+        chart = dict(d=dates, c=close, o=close, h=close, l=close, v=volume, next_close="2026-12-01T21:05Z")
+        charts["US/"+code] = chart
+        p = dict(account="demo", code=code, market="US", currency="USD", inventory_verified=True,
+                 risk=dict(stop=85., status="ok"))
+        positions.append(p)
+        fill = dict(account="demo",code=code,market="US",cycle_start=dates[-7],date=dates[-7],
+                    side="buy",qty=10,unit_price=100.,after_avg=100.)
+        trades.append(fill)
+        if code == "ADD":
+            trades.append(dict(fill,date=dates[-1],unit_price=120.,after_avg=110.))
+        # Rebound from 98 to 105 retains the earlier diamond in the 25-bar count.
+        pressure = h.series(chart).pressure.tail(25)
+        assert pressure.sum() == 1 and pressure.at[dates[-6]]
+    data = dict(close_review=dict(charts=charts), analytics=dict(trades=trades))
+    at = AppTest.from_string("import holdings_review as h\nimport pandas as pd\n"
+        + f"h.render({data!r},{positions!r},pd.Timestamp('2026-12-01T13:00Z'),False,lambda p:p['code'])").run()
+    assert not at.exception
+    table = at.dataframe[0].value
+    assert table["종목 · 계좌"].tolist() == ["DROP · US / demo", "ADD · US / demo"]
+    assert table["보유 중 최고 종가 대비(%)"].tolist() == [-20.,0.]
+    labels = [item.value for item in at.caption]
+    assert any("최고 +20.0%" in t and "현재 +9.1% (평단 110.00)" in t for t in labels)
+    assert any("최고 +20.0%" in t and "현재 -4.0% (평단 100.00)" in t for t in labels)
+    assert sum("◆ 워치리스트 매도압력 1일 / 25봉" in t for t in labels) == 2

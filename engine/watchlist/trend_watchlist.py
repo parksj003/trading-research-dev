@@ -2364,6 +2364,12 @@ def _calc_weighted_rs(w_map: dict[str, float], src: dict[str, float]) -> float:
     w_sum = sum(w for w, _ in valid_pairs)
     return float(sum(w * val for w, val in valid_pairs) / w_sum) if w_sum > 0 else 0.0
 
+def rs_high_flags(relative, relative_high, distance_from_price_high):
+    """Shared scalar/Series rule for relative-strength high and blue-dot observations."""
+    high = relative >= relative_high * 0.995
+    return high, high & (distance_from_price_high <= -0.02)
+
+
 def compute_features(
     hist: pd.DataFrame,
     benchmark: pd.DataFrame,
@@ -2466,14 +2472,13 @@ def compute_features(
             raw_rs_prev20 = _calc_weighted_rs(active_w, rel_p20)
         pure_rs_prev20 = _calc_weighted_rs(std_w, rets_p20)
 
-    rs_line_new_high = False
+    rs_line_new_high = rs_blue_dot = False
     if not aligned_b.empty:
         valid_b = aligned_b > 0
         if valid_b.sum() >= 180:
             rs_line = (close[valid_b] / aligned_b[valid_b]).tail(252)
-            if not rs_line.empty and float(rs_line.iloc[-1]) >= float(rs_line.max()) * 0.995:
-                rs_line_new_high = True
-    rs_blue_dot = bool(rs_line_new_high and (dist_high <= -0.02))
+            if not rs_line.empty:
+                rs_line_new_high, rs_blue_dot = rs_high_flags(float(rs_line.iloc[-1]), float(rs_line.max()), dist_high)
 
     # Keep session positions: dropna() would turn yesterday's volume into today's.
     vol = pd.to_numeric(hist["Volume"], errors="coerce") if "Volume" in hist else pd.Series(dtype=float)
