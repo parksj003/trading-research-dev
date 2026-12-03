@@ -499,3 +499,15 @@ def test_review_blue_dot_agrees_with_screener_and_never_uses_future_prices():
     updated = engine.review_blue_dots(chart, benchmark.Close, w)
     assert updated[:-1] == dots[:-1] and updated[-1] is False
     assert engine.review_blue_dots(chart, benchmark.Close.drop(dates[200]), w)[-1] is None
+
+
+def test_review_close_prefix_requires_overlap_and_consecutive_sessions():
+    class Calendar:
+        sessions_in_range = staticmethod(pd.bdate_range)
+
+    chart = {"d": ["2024-01-05"], "c": [103.]}
+    rows = [{"date": f"2024010{i}", "close": 98. + i, "split": i == 4} for i in (2, 4, 5)]
+    prefix = engine.review_close_prefix(rows, "2024-01-02", chart, Calendar())
+    assert prefix == {"d": ["2024-01-04"], "c": [102.], "splits": ["2024-01-04"]}
+    chart["c"][0] = 77
+    assert engine.review_close_prefix(rows, "2024-01-02", chart, Calendar()) is None

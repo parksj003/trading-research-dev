@@ -367,3 +367,24 @@ def test_price_drawdown_and_cost_change_are_separate_in_the_grid():
     assert any("최고 +20.0%" in t and "현재 +9.1% (평단 110.00)" in t for t in labels)
     assert any("최고 +20.0%" in t and "현재 -4.0% (평단 100.00)" in t for t in labels)
     assert sum("◆ 워치리스트 매도압력 1일 / 25봉" in t for t in labels) == 2
+
+
+def test_review_long_cycle_uses_older_peak_and_dated_costs():
+    import pandas as pd
+    import holdings_review as h
+    dates = ["2025-01-02", "2025-01-03"]
+    chart = dict(d=dates, c=[120., 108.], o=[120., 108.], h=[120., 108.],
+                 l=[120., 108.], v=[100, 100])
+    fills = [dict(date="2024-12-31", after_avg=100.), dict(date=dates[0], after_avg=110.)]
+    pos = dict(inventory_verified=True, avg_cost=110.)
+    def read():
+        return h.review(pos, chart, fills, pd.Timestamp("2025-01-04", tz="UTC"), False, {})
+    assert read()["price_from_peak_pct"] is None
+    assert read()["current_pct"] == pytest.approx((108 / 110 - 1) * 100)
+    chart["close_prefix"] = dict(d=["2024-12-31"], c=[150.], splits=[])
+    result = read()
+    assert result["price_from_peak_pct"] == pytest.approx(-28.)
+    assert result["returns"].peak_pct == 50.
+    assert list(result["frame"].index) == dates
+    chart["close_prefix"]["splits"].append("2024-12-31")
+    assert read()["returns"] is None

@@ -503,6 +503,27 @@ def trend_state(position):
 
 
 
+def review_close_prefix(rows, start, chart, calendar):
+    """Keep the uninterrupted, split-aware closing history adjoining the display chart."""
+    boundary = chart["d"][0]
+    sessions = calendar.sessions_in_range(start, boundary).strftime("%Y-%m-%d").tolist()
+    by_day = {r["date"]: r for r in rows}
+    anchor = by_day.get(boundary.replace("-", ""))
+    if not anchor or not math.isclose(anchor["close"], chart["c"][0], rel_tol=1e-8):
+        return None
+    dates, closes, splits = [], [], []
+    for day in reversed(sessions[:-1]):
+        row = by_day.get(day.replace("-", ""))
+        if not row or not math.isfinite(row["close"]) or row["close"] <= 0:
+            break
+        dates.append(day)
+        closes.append(row["close"])
+        if row["split"]:
+            splits.append(day)
+    if dates:
+        return {"d": dates[::-1], "c": closes[::-1], "splits": splits[::-1]}
+
+
 def review_history(hist, market, now, watchlist):
     """Bounded, consecutive closed sessions. Keep missing source OHLC/volume explicit."""
     ready = watchlist.session_ready_times(hist.index, market)
