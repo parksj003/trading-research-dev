@@ -90,7 +90,9 @@ def review(position, chart, fills, now, stale, recon):
         r["patterns"].append("252일 종가 최고")
     flags = position.get("quality") or []
     accounting = {"order_ambiguous", "fractional_excluded", "insufficient_inventory", "negative_inventory", "cost_unknown"}
-    split = bool(fills and any(d >= fills[0]["date"] for d in chart.get("splits", [])))
+    prefix = chart.get("close_prefix") or {}
+    split_days = chart.get("splits", []) + prefix.get("splits", [])
+    split = bool(fills and any(d >= fills[0]["date"] for d in split_days))
     r["split"] = split
     if set(flags) & accounting or split or not fills or any(t["date"] > day for t in fills):
         r["reason"] = "체결 순서·수량·분할 또는 보유 사이클과 가격 기준일 대조 필요"
@@ -99,13 +101,26 @@ def review(position, chart, fills, now, stale, recon):
         r["reason"] = "현재 손절 계획이 차트 기준일 이후에 기록됨"
         return r
     start = fills[0]["date"]
-    if start in frame.index:
-        closes = frame.loc[start:day, "c"]
+    history = frame[["c"]]
+    if start < frame.index[0] and prefix.get("d"):
+        older = pd.DataFrame({"c": prefix["c"]}, index=prefix["d"])
+        history = pd.concat([older, history])
+    if start in history.index:
+        closes = history.loc[start:day, "c"]
         if closes.gt(0).all() and closes.notna().all():
             peak = closes.idxmax()
             r.update(peak_close_day=peak, peak_close=closes.at[peak],
                      price_from_peak_pct=(closes.iloc[-1] / closes.at[peak] - 1) * 100)
-            r["returns"] = cycle_returns(frame, fills, day)
+            r["returns"] = cycle_returns(history, fills, day)
+    else:
+        r["coverage_note"] = f"보유 시작 {start} · 연속 종가 확보 {history.index[0]}부터"
+    if r["returns"] is not None:
+        r["current_pct"] = r["returns"].current_pct
+    elif position.get("inventory_verified"):
+        cost = number(fills[-1].get("after_avg"))
+        ledger_cost = number(position.get("avg_cost"))
+        if cost and cost > 0 and ledger_cost and math.isclose(cost, ledger_cost) and number(bar.c) and bar.c > 0:
+            r["current_pct"] = (bar.c / cost - 1) * 100
     if stale or not chart.get("next_close") or now >= pd.Timestamp(chart["next_close"]):
         r["reason"] = f"가격 또는 스냅샷 갱신 필요 · 마지막 종가 {day}"
         return r
@@ -267,7 +282,10 @@ def render(data, held, now, stale, label):
                 st.plotly_chart(chart_figure(r, bars, show_dots, compact=columns >= 3),width="stretch",key=f"portfolio_review_chart_{title}",config={"displayModeBar":False})
                 drawdown = r["price_from_peak_pct"]
                 price_text = f"{drawdown:.1f}%" if drawdown is not None else "미확인"
-                return_text = f"{ret.current_pct:+.1f}%" if ret else "미확인"
+                current = r.get("current_pct")
+                return_text = f"{current:+.1f}%" if current is not None else "미확인"
+                if r.get("coverage_note"):
+                    st.caption(r["coverage_note"])
                 with st.container(horizontal=True, gap="small"):
                     st.markdown(f"보유 중 최고 종가 대비 **{price_text}**", width="content")
                     st.markdown(f"평단 기준 수익률 **{return_text}**", width="content")
