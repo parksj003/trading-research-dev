@@ -1495,12 +1495,17 @@ def ensure_market_journal(repo, date_iso: str, now: datetime, force: bool = Fals
 LAST_CANDLE_ERR = {}  # (시장, 코드) → NH 일봉 조회 실패 사유 (계좌/금액 정보 없음)
 
 
-def fetch_yf_candles(symbol: str, range_str: str = "1y", evidence=False):
+def fetch_yf_candles(symbol: str, range_str: str = "1y", evidence=False, *, date_bounds=None):
     """야후 일봉(OHLCV). 받지 못하면 빈 리스트. NH 일봉 조회 실패 시 폴백용."""
+    query = f"range={range_str}"
+    if date_bounds:
+        start, last = (pd.Timestamp(day, tz="UTC") for day in date_bounds)
+        # Include the boundary candle to verify the price basis at the join.
+        query = f"period1={int((start - pd.Timedelta(days=1)).timestamp())}&period2={int((last + pd.Timedelta(days=2)).timestamp())}"
     for host in YF_HOSTS:
         try:
             events = "&events=splits" if evidence else ""
-            r = HTTP.get(f"https://{host}/v8/finance/chart/{symbol}?interval=1d&range={range_str}{events}",
+            r = HTTP.get(f"https://{host}/v8/finance/chart/{symbol}?interval=1d&{query}{events}",
                          headers={"User-Agent": BROWSER_UA}, timeout=10)
             if r.status_code != 200:
                 continue
@@ -3939,6 +3944,11 @@ def save_portfolio_snapshot(repo, now, context=None, *, apply=True):
               and 0 <= (now.date() - pd.Timestamp(c["end"]).date()).days <= 90]
     closed.sort(key=lambda c: c["end"], reverse=True)
     open_keys = {(c["market"], c["code"]) for c in history["cycles"] if c["end"] is None}
+    first_open = {}
+    for cycle in history["cycles"]:
+        if cycle["end"] is None:
+            key = (cycle["market"], cycle["code"])
+            first_open[key] = min(cycle["start"], first_open.get(key, cycle["start"]))
     charts = {}
     for key in sorted(open_keys):
         diagnostics.setdefault(key, {})
@@ -3968,6 +3978,16 @@ def save_portfolio_snapshot(repo, now, context=None, *, apply=True):
             if held_symbol and not hist.empty:
                 chart = portfolio.review_history(hist, market, now, watchlist)
                 if chart:
+                    first = first_open[(market, code)]
+                    boundary = chart["d"][0]
+                    if first < boundary:
+                        try:
+                            older = fetch_yf_candles(symbol, evidence=True, date_bounds=(first, boundary))
+                            prefix = portfolio.review_close_prefix(older, first, chart, watchlist.get_calendar(market))
+                            if prefix:
+                                chart["close_prefix"] = prefix
+                        except Exception as exc:
+                            logger.warning("보유 기간 종가 보충 실패 (%s)", type(exc).__name__)
                     charts[f"{market}/{code}"] = chart
                     quotes[(market, code)] = {"price": chart["c"][-1], "as_of": chart["d"][-1], "source": "Yahoo daily"}
             if benchmark not in bench_cache:
