@@ -35,6 +35,7 @@ import requests
 import streamlit as st
 import portfolio_view
 from base_count_view import load_base_counts, attach_base_counts, observation_filters, render_base_panel, add_base_overlay
+import market_intelligence_view
 from sector_review_view import load_sector_review, render_sector_review
 import sp400_view
 from manual_watchlist_view import PAGE_LABEL as MANUAL_PAGE, render_manual_watchlist
@@ -2075,6 +2076,18 @@ def tab_sectors(b: Bundle) -> None:
     if d.empty:
         st.info("해당 조건의 데이터가 없습니다.")
         return
+
+    if _secret("MARKET_INTELLIGENCE_ENABLED", "false").lower() == "true":
+        symbol = market_intelligence_view.panel(
+            get_source(), b.man, mk, _read_raw, fetch_file, b.core_errors, sectors=b.sectors
+        )
+        if symbol and not b.cand.empty:
+            matches = b.cand[(b.cand["market"] == mk) & (b.cand["ticker"].astype(str) == symbol)]
+            if matches.empty:
+                st.caption("현재 게시 후보에 해당 종목이 없습니다.")
+            else:
+                st.caption(f"현재 게시 기준 · {symbol} · {matches.iloc[0]['as_of']}")
+                render_stock_sepa_checklist(matches.iloc[0])
 
     label_col = "sector" if lvl == "sector" else "macro_theme"
 
