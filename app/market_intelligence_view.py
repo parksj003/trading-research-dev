@@ -7,7 +7,7 @@ import json
 import re
 import subprocess
 from collections import Counter
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 import requests
 import streamlit as st
@@ -56,59 +56,78 @@ def load_run(key, commit, rule, run, manifest_sha, _read):
     return result
 
 
-def render(result, market, current=True, sectors=None):
+def render(result, market, current=True, sectors=None, received_at=None):
     st.markdown("#### 시장 신호 연결")
     st.caption("기존 지표를 연결한 관찰 기록입니다. 매수 적격은 기존 종목 진단에서 확인하세요.")
-    coverage = {
-        r["session_date"]: r for r in result["coverage"] if r["market"] == market and r["session_date"]
-    }
+    if received_at:
+        st.caption(f"관찰 산출물 게시 시각 미확인 · 이 화면 최초 수신 {received_at}")
+    market_coverage = [r for r in result["coverage"] if r["market"] == market]
+    latest = market_coverage[-1] if market_coverage else {}
+    pending = not latest.get("evaluated")
+    if latest and pending:
+        timestamp = result["inputs"][latest["input"]]["available_at"]
+        last_evaluated = latest.get("last_evaluated_session")
+        previous = f" · 마지막 평가 거래일 {last_evaluated}" if last_evaluated else ""
+        reason = latest.get("reason") or latest["quality"]
+        st.warning(f"최신 판본 평가 보류 · {reason} · 코어 이용 가능 {timestamp}{previous}")
+    coverage = {r["session_date"]: r for r in market_coverage if r["session_date"]}
     if not coverage:
         st.info("거래일 미확인 · 평가할 수 없습니다.")
         return
     end = max(coverage)
+    if latest.get("session_date") and latest["session_date"] < end and not pending:
+        timestamp = result["inputs"][latest["input"]]["available_at"]
+        st.caption(f"최신 수신 코어의 거래일 {latest['session_date']} · 이용 가능 {timestamp}")
     weeks = st.radio("조회 기간", [1, 2, 4], index=2, horizontal=True, format_func=lambda n: f"{n}주")
     start = (date.fromisoformat(end) - timedelta(weeks=weeks)).isoformat()
     days = {day: r for day, r in coverage.items() if start < day <= end}
     st.caption("게시가 확인된 거래일 " + " · ".join(sorted(days)))
     last = coverage[end]
     meta = result["inputs"][last["input"]]
-    st.caption(f"거래일 {end} · 게시 {meta['available_at']} · {last['quality']}")
+    st.caption(f"거래일 {end} · 코어 이용 가능 {meta['available_at']} · {last['quality']}")
     rows = [
         e
         for e in result["events"]
-        if e["market"] == market
-        and e["session_date"] in days
-        and days[e["session_date"]]["input"] == e["input"]
+        if e["market"] == market and e["session_date"] in days
     ]
-    counts = Counter(r["transition"] for r in rows if r["session_date"] == end)
-    st.write(f"최근 거래일 · 새 관찰 {counts['신규']} · 유지 {counts['유지']} · 종료 {counts['종료']}")
+    if not pending:
+        counts = Counter(r["transition"] for r in rows if r["session_date"] == end and r["input"] == last["input"])
+        st.write(f"최근 거래일 · 새 관찰 {counts['신규']} · 유지 {counts['유지']} · 종료 {counts['종료']} · 철회 {counts['철회']}")
     if any(r["quality"] != "정상" for r in days.values()):
         st.caption("자료가 부족한 비교 조건은 평가 보류입니다.")
-    if not rows:
+    if not rows and not pending:
         st.info(
             "평가 가능한 조건에서 관찰 이벤트 없음"
             if last.get("evaluated")
             else "데이터 부족으로 평가하지 못했습니다."
         )
+    if not rows:
         return
     label = st.selectbox(
         "관찰 섹터 또는 지수",
         sorted({(r["theme"], r["label"]) for r in rows}),
         format_func=lambda k: " · ".join(filter(None, k)),
     )
-    choices = [r for r in reversed(rows) if (r["theme"], r["label"]) == label]
+    choices = sorted(
+        (r for r in rows if (r["theme"], r["label"]) == label),
+        key=lambda e: (e["session_date"], e["revision"], e["kind"]),
+        reverse=True,
+    )
     r = st.selectbox(
-        "관찰 기록", choices, format_func=lambda e: f"{e['session_date']} · {e['kind']} · {e['transition']}"
+        "관찰 기록", choices,
+        format_func=lambda e: f"{e['session_date']} · {e['kind']} · 판본 {e['revision']} · {e['transition']}",
     )
     evidence = r["evidence"]
     state = {True: "조건 충족", False: "조건 해제", None: "조건 평가 보류"}[r["condition"]]
     st.caption(f"{r['state']} · {state}")
+    if (withdrawn := evidence.get("withdraws_input")) is not None:
+        st.caption(f"같은 거래일의 앞선 관찰을 철회했습니다. 앞선 코어 이용 가능 {result['inputs'][withdrawn]['available_at']}")
     for heading, line in zip(
         ("관측 사실", "함께 볼 근거와 반대 근거", "대표성 한계", "다음 거래일"), r["summary"]
     ):
         st.markdown(f"**{heading}**  \n{line}")
     st.caption(
-        f"당시 게시 {result['inputs'][r['input']]['available_at']} · 판본 {r['revision']} · {r['quality']} · {r['persistence']}"
+        f"당시 코어 이용 가능 {result['inputs'][r['input']]['available_at']} · 판본 {r['revision']} · {r['quality']} · {r['persistence']}"
     )
     if r["kind"] == "A":
         daily = evidence.get("one_session_change", {}).get("median_rs")
@@ -122,6 +141,7 @@ def render(result, market, current=True, sectors=None):
         st.write(
             f"후보 중 거래량 확장 {evidence['volume_expanded']}/{evidence['volume_valid']}종목 · 후보 전체 {evidence['candidate_total']}종목"
         )
+    current = current and not pending and r["input"] == len(result["inputs"]) - 1
     if current and sectors is not None and r["kind"] in ("A", "B"):
         selected = sectors[
             (sectors["market"] == market)
@@ -132,16 +152,20 @@ def render(result, market, current=True, sectors=None):
         if len(selected) == 1:
             latest = selected.iloc[0]
             st.write(
-                f"현재 게시 {end} · 중앙 RS {latest['median_rs']}점 · "
+                f"현재 게시 {r['session_date']} · 중앙 RS {latest['median_rs']}점 · "
                 f"통과 {latest['passed_cnt']}/{latest['univ_total']}종목 · 기존 적격 {latest['actionable_cnt']}종목"
             )
     if current and evidence.get("candidates"):
-        return st.selectbox("현재 게시 종목 상세", [""] + [m["ticker"] for m in evidence["candidates"]])
+        return st.selectbox(
+            "현재 게시 종목 상세", [None] + [(m["track"], m["ticker"]) for m in evidence["candidates"]],
+            format_func=lambda candidate: f"{candidate[1]} · {candidate[0]}" if candidate else "선택",
+        )
 
 
 def panel(src, core, market, read, cached_read, core_errors, sectors=None):
     key = json.dumps({k: v for k, v in src.items() if k != "token"}, sort_keys=True)
     memory = ("market-intelligence", key)
+    reception = ("market-intelligence-reception", key)
     try:
         pointer = cached_read(key, core["run_id"], "market_intelligence/latest.json", src)
         if not pointer and memory in st.session_state:
@@ -170,6 +194,9 @@ def panel(src, core, market, read, cached_read, core_errors, sectors=None):
                 and hashlib.sha256(raw).hexdigest() == meta["source_manifest_hash"]
                 and json.loads(raw) == core
             )
+        last_received = st.session_state.get(reception)
+        if not last_received or last_received[0] != pointer["run_id"]:
+            st.session_state[reception] = (pointer["run_id"], datetime.now(timezone.utc).isoformat(timespec="seconds"))
         st.session_state[memory] = result
     except Exception:
         result = st.session_state.get(memory)
@@ -180,6 +207,6 @@ def panel(src, core, market, read, cached_read, core_errors, sectors=None):
     if not current:
         st.warning("이전 정상 자료만 표시 중 · 현재 코어와 혼합 비교를 보류합니다.")
     try:
-        return render(result, market, current, sectors)
+        return render(result, market, current, sectors, st.session_state.get(reception, (None, None))[1])
     except (KeyError, ValueError, TypeError, IndexError):
         st.warning("관찰 게시 형식 확인 필요")

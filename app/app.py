@@ -2078,11 +2078,14 @@ def tab_sectors(b: Bundle) -> None:
         return
 
     if _secret("MARKET_INTELLIGENCE_ENABLED", "false").lower() == "true":
-        symbol = market_intelligence_view.panel(
+        candidate = market_intelligence_view.panel(
             get_source(), b.man, mk, _read_raw, fetch_file, b.core_errors, sectors=b.sectors
         )
-        if symbol and not b.cand.empty:
-            matches = b.cand[(b.cand["market"] == mk) & (b.cand["ticker"].astype(str) == symbol)]
+        if candidate and not b.cand.empty:
+            track, symbol = candidate
+            matches = b.cand[
+                (b.cand["market"] == mk) & (b.cand["sub_market"] == track) & (b.cand["ticker"].astype(str) == symbol)
+            ]
             if matches.empty:
                 st.caption("현재 게시 후보에 해당 종목이 없습니다.")
             else:

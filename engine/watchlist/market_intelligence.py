@@ -12,13 +12,17 @@ import re
 import subprocess
 import tempfile
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import lru_cache
+from itertools import groupby
 from pathlib import Path
+
+from pandas import isna
 
 from .session_calendar import get_calendar
 
 TRACKS = {"KR": ("KOSPI", "KOSDAQ"), "US": ("NASDAQ100", "SP500")}
+CORE_PATH = "watchlist/published/latest/"
 RULE = "connections-v1"
 CONFIG = {"version": 1, "lag": 5, "volume_ratio_min": 1.5, "rs_baseline_min": 90}
 calendar = lru_cache(maxsize=2)(get_calendar)
@@ -58,21 +62,25 @@ def offset(market, day, count):
     return calendar(market).session_offset(day, count).date().isoformat()
 
 
-def source(repo, receipt):
-    commit = receipt["after"]
+def _validate_receipt(receipt):
+    before = receipt.get("before")
     if (
-        not re.fullmatch("[0-9a-f]{40}", commit)
-        or receipt["activity_type"] != "push"
+        not re.fullmatch("[0-9a-f]{40}", receipt["after"])
+        or (before is not None and not re.fullmatch("[0-9a-f]{40}", before))
+        or receipt["activity_type"] not in ("push", "force_push")
         or receipt["ref"] != "refs/heads/main"
     ):
         raise ValueError("invalid publication receipt")
 
-    def read(name):
-        return subprocess.check_output(
-            ["git", "-C", repo, "show", f"{commit}:watchlist/published/latest/{name}"]
-        )
 
-    raw = read("manifest.json")
+def _read_core(repo, commit, name):
+    return subprocess.check_output(["git", "-C", repo, "show", f"{commit}:{CORE_PATH}{name}"])
+
+
+def source(repo, receipt, *, manifest_bytes=None):
+    _validate_receipt(receipt)
+    commit = receipt["after"]
+    raw = manifest_bytes if manifest_bytes is not None else _read_core(repo, commit, "manifest.json")
     man = json.loads(raw)
     when = instant(receipt["timestamp"])
     if instant(man["generated_at"]) > when or not man["run_id"]:
@@ -86,9 +94,13 @@ def source(repo, receipt):
         available_at=when.isoformat(),
         as_of=man["as_of"],
     )
+    if "config_hash" in man:
+        meta["source_config_hash"] = man["config_hash"]
+    if receipt.get("before"):
+        meta["source_previous_commit"] = receipt["before"]
     files = {}
     for name in ("summary.json", "sectors.csv", "candidates.csv"):
-        data = read(name)
+        data = _read_core(repo, commit, name)
         spec = man["files"][name]
         if len(data) != spec["bytes"] or digest(data) != spec["sha256"]:
             raise ValueError(f"source integrity failure: {name}")
@@ -104,22 +116,49 @@ def source(repo, receipt):
             files[name] = rows
         else:
             files[name] = json.loads(data)
-    if files["summary.json"]["d_str"] != man["d_str"]:
+    summary = files["summary.json"]
+    if summary["d_str"] != man["d_str"] or any(
+        k in summary and summary[k] != man.get(k) for k in ("run_id", "config_hash")
+    ):
         raise ValueError("manifest / summary mismatch")
     return meta, files
 
 
+@lru_cache(maxsize=4096)
+def _session_close(market, day):
+    if market == "KR":
+        from .trend_watchlist import session_ready_times
+
+        ready = session_ready_times([day], market).iloc[0]
+        return None if isna(ready) else (ready - timedelta(minutes=5)).to_pydatetime()
+    return calendar(market).session_close(day)
+
+
+def _market_session(meta, market):
+    days = {meta["as_of"].get(t) for t in TRACKS[market]}
+    if None in days or "" in days:
+        return None, "트랙 거래일 미확인"
+    if len(days) != 1:
+        return None, "트랙 거래일 불일치"
+    day = days.pop()
+    cal = calendar(market)
+    if not cal.is_session(day):
+        return None, "거래소 세션 미확인"
+    close = _session_close(market, day)
+    if close is None:
+        return None, "장 마감 시각 미확인"
+    if close > instant(meta["generated_at"]):
+        return None, "장 마감 전 생성"
+    return day, None
+
+
 def snapshot(meta, files, market):
+    day, _ = _market_session(meta, market)
+    if not day:
+        return None
     summary = files["summary.json"]
     regimes = summary["regimes"]
     tracks = TRACKS[market]
-    days = {meta["as_of"].get(t) for t in tracks}
-    if len(days) != 1 or None in days:
-        return None
-    day = days.pop()
-    cal = calendar(market)
-    if not cal.is_session(day) or cal.session_close(day) > instant(meta["generated_at"]):
-        return None
     rows = [r for r in files["candidates.csv"] if r["market"] == market]
     sectors = {}
     for row in files["sectors.csv"]:
@@ -168,12 +207,13 @@ def sector_values(row):
     }
 
 
-def observations(s, prev):
+def observations(s, prev, earlier_sectors=()):
     day, market = s["day"], s["market"]
     lag = offset(market, day, -CONFIG["lag"])
-    for (theme, sector), row in s["sectors"].items():
+    sectors = s["sectors"]
+    for theme, sector in sorted(set(sectors) | set((prev or {}).get("sectors", ())) | set(earlier_sectors)):
         key = (theme, sector)
-        now = sector_values(row)
+        now = sector_values(sectors.get(key, {}))
         old = sector_values((prev or {}).get("sectors", {}).get(key, {}))
         rows = [r for r in s["rows"] if (r["macro_theme"], r["sector"]) == key]
         valid = [r for r in rows if fresh(r, day) and s["ok"][r["sub_market"]]]
@@ -204,6 +244,9 @@ def observations(s, prev):
         context["candidate_valid"] = len(valid)
         context["risk_management"] = {t: s["regimes"].get(t, {}).get("signal_light") for t in TRACKS[market]}
         limitation = "전체 구성·분류 이력 미확인"
+        missing_sector = key not in sectors
+        if missing_sector:
+            limitation += " · 이번 게시에 같은 섹터 분류 없음"
         if old["univ_total"] is not None and old["univ_total"] != now["univ_total"]:
             limitation += " · 모집단 분모 변경"
         if prev and any(k[1] == sector and k[0] != theme for k in prev["sectors"]):
@@ -225,7 +268,7 @@ def observations(s, prev):
             and len(valid) == len(rows)
             and all(m["rs_high"] is not None and regimes[m["track"]] for m in members)
         )
-        condition = True if len(strong) >= 2 else False if certain else None
+        condition = None if missing_sector else True if len(strong) >= 2 else False if certain else None
         yield (
             ("B", theme, sector),
             condition,
@@ -233,7 +276,8 @@ def observations(s, prev):
                 context,
                 strong=strong,
                 comparison=day,
-                limit="후보 표본 내 동반 강세 · 전체 산업 대표성 미확인",
+                limit="후보 표본 내 동반 강세 · 전체 산업 대표성 미확인"
+                + (" · 이번 게시에 같은 섹터 분류 없음" if missing_sector else ""),
             ),
         )
     for track in TRACKS[market]:
@@ -283,6 +327,10 @@ def summarize(kind, d, day):
     def fmt(value):
         return "미확인" if value is None else f"{value:g}"
 
+    def pass_rate(values):
+        count, total = values["passed_cnt"], values["univ_total"]
+        return None if count is None or not total else 100 * count / total
+
     if kind == "A":
         fact = (
             f"게시 RS 중앙값 {fmt(old['median_rs'])} → {fmt(now['median_rs'])}점, "
@@ -292,7 +340,8 @@ def summarize(kind, d, day):
         delta = None if None in breadth else breadth[1] - breadth[0]
         counter = (
             f"50일선 상회율 변화 {fmt(delta)}%p · 순위 {fmt(old['sub_rank'])} → {fmt(now['sub_rank'])}위 · "
-            f"Power {fmt(old['sector_power'])} → {fmt(now['sector_power'])}점 · 기존 적격 {fmt(now['actionable_cnt'])}종목"
+            f"Power {fmt(old['sector_power'])} → {fmt(now['sector_power'])}점 · 기존 적격 {fmt(now['actionable_cnt'])}종목 · "
+            f"통과율 {fmt(pass_rate(old))} → {fmt(pass_rate(now))}%"
         )
         follow = "다음 세션에도 RS와 통과 종목 수가 함께 개선되는지 확인"
     elif kind == "B":
@@ -316,50 +365,55 @@ def summarize(kind, d, day):
 
 def evaluate(publications):
     snapshots = defaultdict(dict)
-    states = defaultdict(dict)
+    states = defaultdict(lambda: defaultdict(dict))
+    market_coverage = defaultdict(dict)
+    last_evaluated = {}
     events, coverage, inputs, samples = [], [], [], []
     for meta, files in publications:
         inputs.append(meta)
+        index = len(inputs) - 1
         for market in TRACKS:
             s = snapshot(meta, files, market)
             if not s:
                 coverage.append(
-                    dict(market=market, session_date=None, quality="미확인", input=len(inputs) - 1)
+                    dict(market=market, session_date=None, quality="미확인", input=index, evaluated=0,
+                         reason=_market_session(meta, market)[1], last_evaluated_session=last_evaluated.get(market))
                 )
                 continue
             day = s["day"]
             history = snapshots[market]
             previous_revision = history.get(day)
-            rev = 1 + sum(r["market"] == market and r["session_date"] == day for r in coverage)
-            s["revision"] = rev
+            previous_coverage = market_coverage[market].get(day, {})
+            rev = 1 + previous_coverage.get("revision", 0)
             if all(s["ok"].values()) or not previous_revision or not all(previous_revision["ok"].values()):
                 history[day] = s
             baseline = history.get(offset(market, day, -CONFIG["lag"]))
             yesterday = history.get(offset(market, day, -1))
-            results = list(observations(s, baseline))
-            previous_input = next(
-                (
-                    r["input"]
-                    for r in reversed(coverage)
-                    if r["market"] == market and r["session_date"] == day
-                ),
-                None,
-            )
+            earlier_sectors = set((yesterday or {}).get("sectors", ())) | set((previous_revision or {}).get("sectors", ()))
+            for (kind, theme, label), past in states[market].items():
+                if kind in ("A", "B") and (theme, label) not in s["sectors"]:
+                    through_today = max((date for date in past if date <= day), default=None)
+                    if through_today and (past[through_today].get("active") or past[through_today].get("withdrawn")):
+                        earlier_sectors.add((theme, label))
+            results = list(observations(s, baseline, earlier_sectors))
             unknown = sum(hit is None for _, hit, _ in results)
-            coverage.append(
-                dict(
-                    market=market,
-                    session_date=day,
-                    revision=rev,
-                    input=len(inputs) - 1,
-                    quality="지연" if not all(s["ok"].values()) else "부분 확인" if unknown else "정상",
-                    supersedes_input=previous_input,
-                    unknown=unknown,
-                    evaluated=len(results) - unknown,
-                )
+            evaluated = len(results) - unknown
+            if evaluated:
+                last_evaluated[market] = max(day, last_evaluated.get(market, day))
+            record = dict(
+                market=market,
+                session_date=day,
+                revision=rev,
+                input=index,
+                quality="지연" if not all(s["ok"].values()) else "부분 확인" if unknown else "정상",
+                supersedes_input=previous_coverage.get("input"),
+                unknown=unknown,
+                evaluated=evaluated,
+                last_evaluated_session=last_evaluated.get(market),
+                unverified=[list(key) for key, hit, _ in results if hit is None],
             )
-            # Preserve the missing reason even when there is no active episode.
-            coverage[-1]["unverified"] = [list(key) for key, hit, _ in results if hit is None]
+            coverage.append(record)
+            market_coverage[market][day] = record
             for key, hit, evidence in results:
                 kind, theme, label = key
                 evidence["comparison_commit"] = (
@@ -378,9 +432,10 @@ def evaluate(publications):
                         if value is not None and evidence["now"][k] is not None
                     }
                 identity = digest(encode([RULE, market, *key]))[:24]
-                past = states[identity]
-                earlier = [date for date in past if date < day]
-                last = past[max(earlier)] if earlier else {}
+                past = states[market][key]
+                earlier = max((date for date in past if date < day), default=None)
+                last = past.get(earlier, {})
+                same_day = past.get(day, {})
                 episode = last.get("active")
                 prior_hits = [past.get(offset(market, day, -n), {}).get("hit") for n in (1, 2)]
                 status = "유지" if episode else None
@@ -388,21 +443,32 @@ def evaluate(publications):
                     episode, status = identity + "-" + day, "신규"
                 elif episode and hit is False and prior_hits[0] is False:
                     status = "종료"
-                if hit is not None or day not in past or all(s["ok"].values()):
-                    past[day] = dict(hit=hit, active=episode if status != "종료" else None)
-                if hit is None and not episode and past.get(day, {}).get("active"):
-                    episode, status = past[day]["active"], "유지"
+                elif not episode and same_day:
+                    prior_episode = same_day.get("active") or same_day.get("withdrawn")
+                    if hit is False and prior_episode:
+                        episode, status = prior_episode, "철회"
+                        evidence["withdraws_input"] = same_day.get("first_hit_input")
+                    elif hit is None and same_day.get("active"):
+                        episode, status = same_day["active"], "유지"
+                if hit is not None or not same_day or all(s["ok"].values()):
+                    past[day] = dict(
+                        hit=hit,
+                        active=episode if status in ("신규", "유지") else None,
+                        withdrawn=episode if status == "철회" else same_day.get("withdrawn"),
+                        first_hit_input=index if status == "신규" and not same_day.get("active")
+                        else same_day.get("first_hit_input"),
+                    )
                 if episode:
                     events.append(
                         dict(
                             notification_id=episode + "-" + ("종료" if status == "종료" else "시작")
-                            if status != "유지"
+                            if status in ("신규", "종료")
                             else None,
                             event_id=identity + "-" + day,
                             sector_id=digest(encode([market, theme, label]))[:24],
                             episode_id=episode,
                             revision=rev,
-                            input=len(inputs) - 1,
+                            input=index,
                             kind=kind,
                             market=market,
                             theme=theme,
@@ -410,7 +476,7 @@ def evaluate(publications):
                             session_date=day,
                             transition=status,
                             condition=hit,
-                            state="종료" if status == "종료" else "진행",
+                            state=status if status in ("종료", "철회") else "진행",
                             persistence="지속 관찰"
                             if sum(x is True for x in [hit, *prior_hits]) >= 2
                             else "초기",
@@ -435,7 +501,7 @@ def evaluate(publications):
                         if v
                     ]
                     if groups:
-                        samples.append([len(inputs) - 1, market, day, r["sub_market"], r["ticker"], groups])
+                        samples.append([index, market, day, r["sub_market"], r["ticker"], groups])
     return dict(
         inputs=inputs,
         coverage=coverage,
@@ -481,12 +547,26 @@ def maturity(market, entry, through, observed, horizon=20):
     return "성숙" if all(s.date().isoformat() in observed for s in needed) else "결측"
 
 
+def _atomic_write(path, raw):
+    fd, temporary = tempfile.mkstemp(dir=path.parent)
+    temporary = Path(temporary)
+    try:
+        with os.fdopen(fd, "wb") as file:
+            file.write(raw)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def publish(result, root):
-    if not result["inputs"] or not any(
-        r.get("evaluated") for r in result["coverage"] if r["input"] == len(result["inputs"]) - 1
-    ):
-        raise ValueError("latest source has no evaluable observations")
-    body = gzip.compress(encode(result), compresslevel=6, mtime=0)
+    if not result["inputs"] or not any(r["input"] == len(result["inputs"]) - 1 for r in result["coverage"]):
+        raise ValueError("latest source has no observation coverage")
+    raw_result = encode(result)
+    if len(raw_result) > 64_000_000:
+        raise ValueError("observation payload exceeds decoded size limit")
+    body = gzip.compress(raw_result, compresslevel=6, mtime=0)
+    if len(body) > 8_000_000:
+        raise ValueError("observation payload exceeds compressed size limit")
     run = digest(body + encode([RULE, CONFIG]))[:32]
     manifest = encode(
         dict(
@@ -507,34 +587,87 @@ def publish(result, root):
     root.mkdir(parents=True, exist_ok=True)
     with (root / ".prepare.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        latest = root / "latest.json"
+        current_pointer = None
+        if latest.exists():
+            current_pointer = latest.read_bytes()
+            current = json.loads(current_pointer)
+            previous = json.loads((root / "runs" / current["run_id"] / "manifest.json").read_bytes())
+            last_source = result["inputs"][-1]
+            previous_source = previous["source"]
+            previous_time = instant(previous_source["available_at"])
+            last_time = instant(last_source["available_at"])
+            if previous_time > last_time:
+                raise ValueError("stale publication")
+            if previous_time == last_time and not any(
+                item["source_commit"] == previous_source["source_commit"]
+                and item["source_manifest_hash"] == previous_source["source_manifest_hash"]
+                and instant(item["available_at"]) == previous_time
+                for item in result["inputs"]
+            ):
+                raise ValueError("cannot prove publication order")
         directory = root / "runs" / run
         directory.mkdir(parents=True, exist_ok=True)
         for name, raw in (("events.json.gz", body), ("manifest.json", manifest)):
             path = directory / name
             if not path.exists():
-                with tempfile.NamedTemporaryFile(dir=directory, delete=False) as f:
-                    f.write(raw)
-                os.replace(f.name, path)
+                _atomic_write(path, raw)
             if path.read_bytes() != raw:
                 raise ValueError("immutable run integrity failure")
-        latest = root / "latest.json"
-        if latest.exists():
-            current = json.loads(latest.read_bytes())
-            previous = json.loads((root / "runs" / current["run_id"] / "manifest.json").read_bytes())
-            if instant(previous["source"]["available_at"]) > instant(result["inputs"][-1]["available_at"]):
-                raise ValueError("stale publication")
-        with tempfile.NamedTemporaryFile(dir=root, delete=False) as f:
-            f.write(pointer)
-        os.replace(f.name, latest)
+        if current_pointer != pointer:
+            _atomic_write(latest, pointer)
     return run
 
 
+def _ordered_receipts(receipts, head):
+    pending = {(r.get("before"), r["after"]): r for r in receipts}
+    if len(pending) > 1 and not any(before == head for before, _ in pending if head):
+        destinations = {after for _, after in pending}
+        starts = [edge for edge in pending if edge[0] not in destinations]
+        if len(starts) != 1:
+            raise ValueError("cannot prove publication order")
+        head = starts[0][0]
+    while pending:
+        choices = [edge for edge in pending if edge[0] == head] if len(pending) > 1 else list(pending)
+        if len(choices) != 1:
+            raise ValueError("cannot prove publication order")
+        edge = choices[0]
+        yield pending.pop(edge)
+        head = edge[1]
+        if pending and not any(before == head for before, _ in pending):
+            raise ValueError("cannot prove publication order")
+
+
+def _has_core_manifest(repo, commit):
+    if commit == "0" * 40:
+        return False
+    return bool(subprocess.check_output(
+        ["git", "-C", repo, "ls-tree", f"{commit}^{{commit}}", "--", CORE_PATH + "manifest.json"]
+    ))
+
+
 def replay(repo, receipts, cutoff):
-    seen = set()
-    for receipt in sorted(receipts, key=lambda r: instant(r["timestamp"])):
-        if receipt["after"] not in seen and instant(receipt["timestamp"]) <= cutoff:
-            yield source(repo, receipt)
-            seen.add(receipt["after"])
+    head = head_manifest = None
+    seen_without_lineage = set()
+    ordered = sorted(receipts, key=lambda r: instant(r["timestamp"]))
+    for when, batch in groupby(ordered, key=lambda r: instant(r["timestamp"])):
+        if when > cutoff:
+            break
+        batch = list(batch)
+        for receipt in batch:
+            _validate_receipt(receipt)
+        for receipt in _ordered_receipts(batch, head):
+            after, before = receipt["after"], receipt.get("before")
+            if after == head or (before is None and after in seen_without_lineage):
+                continue
+            current = _read_core(repo, after, "manifest.json")
+            previous = head_manifest
+            if before is not None and before != head:
+                previous = _read_core(repo, before, "manifest.json") if _has_core_manifest(repo, before) else None
+            head, head_manifest = after, current
+            seen_without_lineage.add(after)
+            if previous != current:
+                yield source(repo, receipt, manifest_bytes=current)
 
 
 def main():

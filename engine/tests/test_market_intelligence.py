@@ -1,6 +1,7 @@
 import copy
 import gzip
 import json
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -126,6 +127,64 @@ def test_endpoints_track_scope_and_missing_baseline():
     assert not events(mi.evaluate([last]), "B")
 
 
+def test_same_session_withdrawal_does_not_count_as_two_sessions():
+    first = publication("2026-11-27")
+    revision = publication("2026-11-27", strong=False)
+    revision[0].update(available_at="2026-11-28T01:00:00Z", source_commit="b" * 40)
+    later = publication("2026-11-30")
+
+    rows = events(mi.evaluate([first, revision, later]), "B")
+    assert [r["transition"] for r in rows] == ["신규", "철회", "신규"]
+    assert rows[1]["episode_id"] == rows[0]["episode_id"]
+    assert rows[1]["notification_id"] is None
+    assert rows[2]["persistence"] == "초기"
+
+
+def test_disappearing_sector_is_unverified_until_it_is_seen_again():
+    first = publication("2026-11-27")
+    missing = publication("2026-11-30")
+    missing[1]["sectors.csv"].clear()
+    later = publication("2026-12-01", strong=False)
+
+    result = mi.evaluate([first, missing, later])
+    rows = events(result, "B")
+    assert [r["condition"] for r in rows] == [True, None, False]
+    assert [r["transition"] for r in rows] == ["신규", "유지", "유지"]
+    assert ["B", "Synthetic", "Widgets"] in result["coverage"][3]["unverified"]
+
+
+def test_misaligned_tracks_publish_pending_while_preserving_last_evaluation(tmp_path):
+    first = publication("2026-11-27")
+    pending = publication("2026-11-30")
+    pending[0]["as_of"]["SP500"] = "2026-11-27"
+    result = mi.evaluate([first, pending])
+    coverage = [r for r in result["coverage"] if r["market"] == "US"]
+
+    assert coverage[-1]["session_date"] is None
+    assert coverage[-1]["last_evaluated_session"] == "2026-11-27"
+    assert coverage[-1]["evaluated"] == 0
+    assert mi.publish(result, tmp_path / "observations")
+
+
+def test_delayed_korean_close_uses_the_reviewed_session_time():
+    meta, files = publication("2026-11-19")
+    meta["as_of"] = dict.fromkeys(mi.TRACKS["KR"], "2026-11-19")
+    meta["generated_at"] = "2026-11-19T07:29:59Z"
+    assert mi.snapshot(meta, files, "KR") is None
+    meta["generated_at"] = "2026-11-19T07:30:00Z"
+    assert mi.snapshot(meta, files, "KR")["day"] == "2026-11-19"
+
+
+def test_same_source_with_extended_metadata_can_replace_legacy_output(tmp_path):
+    old = publication("2026-11-27")
+    current = copy.deepcopy(old)
+    current[0]["source_config_hash"] = "synthetic-configuration"
+    legacy = mi.publish(mi.evaluate([old]), tmp_path)
+    revised = mi.publish(mi.evaluate([current]), tmp_path)
+    assert revised != legacy
+    assert json.loads((tmp_path / "latest.json").read_bytes())["run_id"] == revised
+
+
 def test_publish_integrity_and_maturity(tmp_path):
     result = mi.evaluate([publication("2026-11-27")])
     run = mi.publish(result, tmp_path)
@@ -140,13 +199,32 @@ def test_publish_integrity_and_maturity(tmp_path):
     assert mi.maturity("US", "2026-11-27", "2026-11-30", ["2026-11-27"], 1) == "성숙"
 
 
-def test_cutoff_excludes_later_correction(monkeypatch):
-    monkeypatch.setattr(mi, "source", lambda repo, r: r["after"])
-    receipts = [
-        dict(after="next", timestamp="2026-11-28T00:10:00Z"),
-        dict(after="first", timestamp="2026-11-27T22:10:00Z"),
-    ]
-    assert list(mi.replay(".", receipts, mi.instant("2026-11-27T23:00:00Z"))) == ["first"]
+def test_failed_pointer_replace_can_retry_without_leaking_temporary_files(tmp_path, monkeypatch):
+    prior = mi.evaluate([publication("2026-11-27")])
+    newer = mi.evaluate([publication("2026-11-27"), publication("2026-11-30")])
+    mi.publish(prior, tmp_path)
+    latest = tmp_path / "latest.json"
+    expected = latest.read_bytes()
+    original_replace = mi.os.replace
+
+    def fail_pointer_replace(src, dst):
+        if dst == latest:
+            raise OSError("simulated pointer failure")
+        return original_replace(src, dst)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mi.os, "replace", fail_pointer_replace)
+        with pytest.raises(OSError, match="pointer failure"):
+            mi.publish(newer, tmp_path)
+    assert latest.read_bytes() == expected
+    assert {p.name for p in tmp_path.iterdir()} == {"latest.json", ".prepare.lock", "runs"}
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        runs = list(pool.map(lambda _: mi.publish(newer, tmp_path), range(2)))
+    assert runs[0] == runs[1] == json.loads(latest.read_bytes())["run_id"]
+    with pytest.raises(ValueError, match="stale publication"):
+        mi.publish(prior, tmp_path)
+    assert json.loads(latest.read_bytes())["run_id"] == runs[0]
 
 
 def test_original_files_and_pinned_publication_contract(tmp_path):
@@ -198,3 +276,44 @@ def test_original_files_and_pinned_publication_contract(tmp_path):
     assert before == {p.name: p.read_bytes() for p in local.iterdir()}
     with pytest.raises(ValueError, match="chronology"):
         mi.source(tmp_path, dict(receipt, timestamp="2026-11-27T21:00:00Z"))
+
+    def push(message, hour, prior):
+        git("add", ".")
+        git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", message)
+        return dict(receipt, before=prior["after"], after=git("rev-parse", "HEAD"), timestamp=hour)
+
+    # Restore the original CSV bytes exactly, including the csv.writer line endings.
+    (local / "sectors.csv").write_bytes(subprocess.check_output(
+        ["git", "-C", tmp_path, "show", "HEAD:watchlist/published/latest/sectors.csv"]
+    ))
+    note = tmp_path / "note.txt"
+    note.write_text("unrelated push")
+    unchanged = push("unrelated", "2026-11-27T22:06:00Z", receipt)
+    original_manifest = (local / "manifest.json").read_bytes()
+    (local / "manifest.json").write_bytes(mi.encode(dict(man, run_id="correction")))
+    correction = push("correction", "2026-11-27T22:07:00Z", unchanged)
+    (local / "manifest.json").write_bytes(original_manifest)
+    restoration = push("restore", "2026-11-27T22:08:00Z", correction)
+
+    cutoff = mi.instant(restoration["timestamp"])
+    pubs = list(mi.replay(tmp_path, [restoration, correction, receipt, unchanged, receipt], cutoff))
+    assert [m["source_commit"] for m, _ in pubs] == [receipt["after"], correction["after"], restoration["after"]]
+    assert [m["source_run_id"] for m, _ in pubs] == ["synthetic", "correction", "synthetic"]
+    assert list(mi.replay(tmp_path, [unchanged], cutoff)) == []
+    first_cutoff = mi.instant(unchanged["timestamp"])
+    assert [m["source_run_id"] for m, _ in mi.replay(tmp_path, [correction, receipt, unchanged], first_cutoff)] == ["synthetic"]
+
+    tied = dict(correction, timestamp=receipt["timestamp"], before=receipt["after"])
+    assert [m["source_run_id"] for m, _ in mi.replay(tmp_path, [tied, receipt], cutoff)] == ["synthetic", "correction"]
+    tied.pop("before")
+    with pytest.raises(ValueError, match="publication order"):
+        list(mi.replay(tmp_path, [tied, receipt], cutoff))
+
+    restored = dict(restoration, after=receipt["after"], activity_type="force_push")
+    assert [m["source_commit"] for m, _ in mi.replay(tmp_path, [receipt, correction, restored], cutoff)] == [
+        receipt["after"], correction["after"], receipt["after"]
+    ]
+    broken = "2026-11-27T22:09:00Z"
+    (local / "sectors.csv").write_bytes(b"damaged")
+    with pytest.raises(ValueError, match="source integrity"):
+        mi.source(tmp_path, push("damaged input", broken, restoration))
