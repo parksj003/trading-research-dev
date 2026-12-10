@@ -11,11 +11,12 @@ import os
 import re
 import subprocess
 import tempfile
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from itertools import groupby
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from pandas import isna
 
@@ -77,7 +78,7 @@ def _read_core(repo, commit, name):
     return subprocess.check_output(["git", "-C", repo, "show", f"{commit}:{CORE_PATH}{name}"])
 
 
-def source(repo, receipt, *, manifest_bytes=None):
+def source(repo, receipt, *, manifest_bytes=None, availability_proven=None):
     _validate_receipt(receipt)
     commit = receipt["after"]
     raw = manifest_bytes if manifest_bytes is not None else _read_core(repo, commit, "manifest.json")
@@ -85,15 +86,20 @@ def source(repo, receipt, *, manifest_bytes=None):
     when = instant(receipt["timestamp"])
     if instant(man["generated_at"]) > when or not man["run_id"]:
         raise ValueError("invalid source chronology")
+    if availability_proven is None:
+        known, previous = _prior_manifest(repo, receipt.get("before"))
+        availability_proven = known and previous != raw
     meta = dict(
         source_commit=commit,
         source_manifest_hash=digest(raw),
         source_run_id=man["run_id"],
         publication_ref=receipt["ref"],
         generated_at=man["generated_at"],
-        available_at=when.isoformat(),
+        available_at=when.isoformat() if availability_proven else None,
         as_of=man["as_of"],
     )
+    if meta["available_at"] is None:
+        meta["observed_at"] = when.isoformat()
     if "config_hash" in man:
         meta["source_config_hash"] = man["config_hash"]
     if receipt.get("before"):
@@ -147,9 +153,20 @@ def _market_session(meta, market):
     close = _session_close(market, day)
     if close is None:
         return None, "장 마감 시각 미확인"
-    if close > instant(meta["generated_at"]):
-        return None, "장 마감 전 생성"
+    if close + timedelta(minutes=5) > instant(meta["generated_at"]):
+        return None, "장 마감 또는 봉 확정 대기"
     return day, None
+
+
+def _latest_ready_session(market, generated_at):
+    now = instant(generated_at)
+    zone = ZoneInfo("Asia/Seoul" if market == "KR" else "America/New_York")
+    cal = calendar(market)
+    day = cal.date_to_session(now.astimezone(zone).date().isoformat(), direction="previous").date().isoformat()
+    close = _session_close(market, day)
+    if close is None:
+        return None
+    return day if close + timedelta(minutes=5) <= now else offset(market, day, -1)
 
 
 def snapshot(meta, files, market):
@@ -168,24 +185,47 @@ def snapshot(meta, files, market):
                 raise ValueError("duplicate sector")
             sectors[key] = row
     ok = {}
+    ready_day = _latest_ready_session(market, meta["generated_at"])
+    track_counts = Counter(row["sub_market"] for row in rows)
     for track in tracks:
         obs = summary.get("price_observation", {}).get("tracks", {}).get(track, {})
+        reference = obs.get("clock_reference_date")
+        # The core diagnostic follows a weekday clock. The exchange calendar resolves
+        # holidays and early closes while the benchmark and candidate dates still apply.
+        diagnostic_consistent = bool(reference) and obs.get("session_unconfirmed") is (reference != day)
         ok[track] = (
-            regimes.get(track, {}).get("as_of") == day == obs.get("benchmark_as_of")
-            and obs.get("session_unconfirmed") is False
-            and obs.get("clock_reference_date") == day
+            ready_day == regimes.get(track, {}).get("as_of") == day == obs.get("benchmark_as_of")
+            and diagnostic_consistent
             and regimes[track].get("regime_quality") == "ok"
-            and obs.get("candidate_rows") == sum(r["sub_market"] == track for r in rows)
+            and obs.get("candidate_rows") == track_counts[track]
         )
-    keys = [(r["sub_market"], r["ticker"]) for r in rows]
-    if len(keys) != len(set(keys)) or any(t not in tracks for t, _ in keys):
+    for index, row in enumerate(rows):
+        ticker = _ticker_key(market, row.get("ticker"))
+        if ticker is None or ticker != row["ticker"]:
+            rows[index] = dict(row, ticker=ticker)
+    keys = [(row["sub_market"], row["ticker"]) for row in rows if row["ticker"]]
+    if len(keys) != len(set(keys)) or any(row["sub_market"] not in tracks for row in rows):
         raise ValueError("invalid candidate identity")
     return dict(meta=meta, market=market, day=day, regimes=regimes, ok=ok, sectors=sectors, rows=rows)
 
 
+def _ticker_key(market, value):
+    if not isinstance(value, str):
+        return None
+    code = value.strip().upper()
+    if code in ("NAN", "NONE", "NULL", "N/A"):
+        return None
+    if market == "KR" and re.fullmatch(r"[A-Z0-9]{1,6}", code):
+        return code.zfill(6)
+    if market == "US" and re.fullmatch(r"[A-Z0-9][A-Z0-9.-]{0,19}", code):
+        return code.replace(".", "-")
+    return None
+
+
 def fresh(row, day):
     return (
-        row["as_of"] == day
+        bool(row["ticker"])
+        and row["as_of"] == day
         and flag(row.get("is_stale_price")) is False
         and number(row.get("stale_bars")) == 0
     )
@@ -373,11 +413,13 @@ def evaluate(publications):
         inputs.append(meta)
         index = len(inputs) - 1
         for market in TRACKS:
-            s = snapshot(meta, files, market)
+            verified = meta["available_at"] is not None
+            s = snapshot(meta, files, market) if verified else None
             if not s:
+                reason = _market_session(meta, market)[1] if verified else "코어 최초 이용 시각 미확인"
                 coverage.append(
                     dict(market=market, session_date=None, quality="미확인", input=index, evaluated=0,
-                         reason=_market_session(meta, market)[1], last_evaluated_session=last_evaluated.get(market))
+                         reason=reason, last_evaluated_session=last_evaluated.get(market))
                 )
                 continue
             day = s["day"]
@@ -393,7 +435,10 @@ def evaluate(publications):
             for (kind, theme, label), past in states[market].items():
                 if kind in ("A", "B") and (theme, label) not in s["sectors"]:
                     through_today = max((date for date in past if date <= day), default=None)
-                    if through_today and (past[through_today].get("active") or past[through_today].get("withdrawn")):
+                    if through_today and (
+                        past[through_today].get("active")
+                        or through_today == day and past[through_today].get("withdrawal_input") is not None
+                    ):
                         earlier_sectors.add((theme, label))
             results = list(observations(s, baseline, earlier_sectors))
             unknown = sum(hit is None for _, hit, _ in results)
@@ -444,17 +489,20 @@ def evaluate(publications):
                 elif episode and hit is False and prior_hits[0] is False:
                     status = "종료"
                 elif not episode and same_day:
-                    prior_episode = same_day.get("active") or same_day.get("withdrawn")
+                    prior_episode = same_day.get("active")
                     if hit is False and prior_episode:
                         episode, status = prior_episode, "철회"
                         evidence["withdraws_input"] = same_day.get("first_hit_input")
                     elif hit is None and same_day.get("active"):
                         episode, status = same_day["active"], "유지"
+                    elif (withdrawal := same_day.get("withdrawal_input")) is not None:
+                        record.setdefault("carried_withdrawals", []).append([*key, withdrawal])
                 if hit is not None or not same_day or all(s["ok"].values()):
                     past[day] = dict(
                         hit=hit,
                         active=episode if status in ("신규", "유지") else None,
-                        withdrawn=episode if status == "철회" else same_day.get("withdrawn"),
+                        withdrawal_input=index if status == "철회" else
+                        None if hit is True else same_day.get("withdrawal_input"),
                         first_hit_input=index if status == "신규" and not same_day.get("active")
                         else same_day.get("first_hit_input"),
                     )
@@ -558,6 +606,41 @@ def _atomic_write(path, raw):
         temporary.unlink(missing_ok=True)
 
 
+def _input_time(source):
+    return instant(source["available_at"] or source["observed_at"])
+
+
+def _input_lineage(result):
+    markets = defaultdict(set)
+    for row in result["coverage"]:
+        markets[row["input"]].add(row["market"])
+    return [[digest(encode([
+        source["source_commit"], source["source_manifest_hash"], _input_time(source).isoformat(), sorted(markets[index]),
+    ])), source["available_at"] is not None] for index, source in enumerate(result["inputs"])]
+
+
+def _preserved_lineage(directory, previous):
+    if "input_lineage" in previous:
+        return previous["input_lineage"]
+    # Legacy runs have lineage only in the verified result body.
+    raw = (directory / "events.json.gz").read_bytes()
+    if len(raw) != previous["events_bytes"] or len(raw) > 8_000_000 or digest(raw) != previous["events_sha256"]:
+        raise ValueError("previous observation integrity failure")
+    with gzip.GzipFile(fileobj=io.BytesIO(raw)) as stream:
+        decoded = stream.read(64_000_001)
+    if len(decoded) > 64_000_000:
+        raise ValueError("previous observation size limit")
+    return _input_lineage(json.loads(decoded))
+
+
+def _keeps_lineage(previous, current):
+    remaining = iter(current)
+    for fingerprint, verified in previous:
+        if not any(prior == fingerprint and (confirmed or not verified) for prior, confirmed in remaining):
+            return False
+    return True
+
+
 def publish(result, root):
     if not result["inputs"] or not any(r["input"] == len(result["inputs"]) - 1 for r in result["coverage"]):
         raise ValueError("latest source has no observation coverage")
@@ -567,7 +650,8 @@ def publish(result, root):
     body = gzip.compress(raw_result, compresslevel=6, mtime=0)
     if len(body) > 8_000_000:
         raise ValueError("observation payload exceeds compressed size limit")
-    run = digest(body + encode([RULE, CONFIG]))[:32]
+    lineage = _input_lineage(result)
+    run = digest(body + encode([RULE, CONFIG, lineage]))[:32]
     manifest = encode(
         dict(
             schema=1,
@@ -575,6 +659,7 @@ def publish(result, root):
             config=CONFIG,
             run_id=run,
             source=result["inputs"][-1],
+            input_lineage=lineage,
             events_sha256=digest(body),
             events_bytes=len(body),
         )
@@ -592,20 +677,19 @@ def publish(result, root):
         if latest.exists():
             current_pointer = latest.read_bytes()
             current = json.loads(current_pointer)
-            previous = json.loads((root / "runs" / current["run_id"] / "manifest.json").read_bytes())
+            previous_dir = root / "runs" / current["run_id"]
+            previous_manifest = (previous_dir / "manifest.json").read_bytes()
+            if digest(previous_manifest) != current["manifest_sha256"]:
+                raise ValueError("previous observation integrity failure")
+            previous = json.loads(previous_manifest)
             last_source = result["inputs"][-1]
             previous_source = previous["source"]
-            previous_time = instant(previous_source["available_at"])
-            last_time = instant(last_source["available_at"])
+            previous_time = _input_time(previous_source)
+            last_time = _input_time(last_source)
             if previous_time > last_time:
                 raise ValueError("stale publication")
-            if previous_time == last_time and not any(
-                item["source_commit"] == previous_source["source_commit"]
-                and item["source_manifest_hash"] == previous_source["source_manifest_hash"]
-                and instant(item["available_at"]) == previous_time
-                for item in result["inputs"]
-            ):
-                raise ValueError("cannot prove publication order")
+            if not _keeps_lineage(_preserved_lineage(previous_dir, previous), lineage):
+                raise ValueError("previous observation lineage is incomplete or out of order")
         directory = root / "runs" / run
         directory.mkdir(parents=True, exist_ok=True)
         for name, raw in (("events.json.gz", body), ("manifest.json", manifest)):
@@ -620,7 +704,9 @@ def publish(result, root):
 
 
 def _ordered_receipts(receipts, head):
-    pending = {(r.get("before"), r["after"]): r for r in receipts}
+    proved_tips = {r["after"] for r in receipts if r.get("before") is not None}
+    pending = {(r.get("before"), r["after"]): r for r in receipts
+               if r.get("before") is not None or r["after"] not in proved_tips}
     if len(pending) > 1 and not any(before == head for before, _ in pending if head):
         destinations = {after for _, after in pending}
         starts = [edge for edge in pending if edge[0] not in destinations]
@@ -638,12 +724,18 @@ def _ordered_receipts(receipts, head):
             raise ValueError("cannot prove publication order")
 
 
-def _has_core_manifest(repo, commit):
+def _prior_manifest(repo, commit):
+    if commit is None:
+        return False, None
     if commit == "0" * 40:
-        return False
-    return bool(subprocess.check_output(
-        ["git", "-C", repo, "ls-tree", f"{commit}^{{commit}}", "--", CORE_PATH + "manifest.json"]
-    ))
+        return True, None
+    tree = subprocess.run(
+        ["git", "-C", repo, "ls-tree", f"{commit}^{{commit}}", "--", CORE_PATH + "manifest.json"],
+        capture_output=True,
+    )
+    if tree.returncode:
+        return False, None
+    return True, _read_core(repo, commit, "manifest.json") if tree.stdout else None
 
 
 def replay(repo, receipts, cutoff):
@@ -658,16 +750,15 @@ def replay(repo, receipts, cutoff):
             _validate_receipt(receipt)
         for receipt in _ordered_receipts(batch, head):
             after, before = receipt["after"], receipt.get("before")
-            if after == head or (before is None and after in seen_without_lineage):
+            if (after == head and before in (None, head)) or (before is None and after in seen_without_lineage):
                 continue
             current = _read_core(repo, after, "manifest.json")
-            previous = head_manifest
-            if before is not None and before != head:
-                previous = _read_core(repo, before, "manifest.json") if _has_core_manifest(repo, before) else None
+            known, previous = (True, head_manifest) if before and before == head else _prior_manifest(repo, before)
+            changed = current != (previous if known else head_manifest)
             head, head_manifest = after, current
             seen_without_lineage.add(after)
-            if previous != current:
-                yield source(repo, receipt, manifest_bytes=current)
+            if changed:
+                yield source(repo, receipt, manifest_bytes=current, availability_proven=known)
 
 
 def main():

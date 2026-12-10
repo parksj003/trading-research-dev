@@ -11,8 +11,10 @@ from market_intelligence_view import load_run
 def test_verified_reader_and_cached_reads():
     sha = lambda b: hashlib.sha256(b).hexdigest()
     run = "a" * 32
-    source = {"source_commit": "b" * 40}
-    payload = {"inputs": [source]}
+    source = {"source_commit": "b" * 40, "source_run_id": "synthetic", "source_manifest_hash": "c" * 64,
+              "available_at": "2026-11-27T22:00:00Z"}
+    payload = {"inputs": [source], "coverage": [dict(market="US", session_date=None, input=0,
+                                                    quality="미확인", evaluated=0)], "events": []}
     body = gzip.compress(json.dumps(payload).encode())
     manifest = json.dumps(
         dict(
@@ -81,6 +83,15 @@ render(dict(
     assert not any("이벤트 없음" in i.value for i in app.info)
 
 
+def test_loaded_timestamp_label_describes_the_displayed_run_load():
+    app = AppTest.from_string("""
+from market_intelligence_view import render
+render(dict(coverage=[], inputs=[], events=[]), 'US', received_at='2026-11-27T22:00:00Z')
+""").run()
+    assert not app.exception
+    assert any("이 판본 화면 로드 2026-11-27T22:00:00Z" in c.value for c in app.caption)
+
+
 def test_withdrawn_and_original_observations_show_their_own_evidence():
     app = AppTest.from_string("""
 from market_intelligence_view import render
@@ -105,6 +116,72 @@ render(dict(inputs=[dict(available_at='2026-11-27T22:00:00Z'), dict(available_at
     assert all(box.label != "현재 게시 종목 상세" for box in app.selectbox)
 
 
+@pytest.mark.parametrize("bad_payload", ["missing", "invalid-reference"])
+def test_invalid_verified_bytes_cannot_displace_last_valid_observations(bad_payload):
+    script = """
+import gzip
+import hashlib
+import json
+import streamlit as st
+import market_intelligence_view as v
+from unittest.mock import patch
+
+def encode(value): return json.dumps(value).encode()
+def sha(value): return hashlib.sha256(value).hexdigest()
+commit = 'a' * 40
+core = dict(run_id='sample')
+source = dict(source_commit=commit, source_run_id='sample', source_manifest_hash=sha(encode(core)),
+              available_at='2026-11-27T22:00:00Z')
+stage = st.radio('Fixture', ['normal', 'invalid', 'unavailable'])
+run = ('b' if stage == 'normal' else 'c') * 32
+coverage = [dict(market='US', session_date='2026-11-27', input=0, quality='정상', evaluated=2)]
+payload = dict(inputs=[source], coverage=coverage, events=[])
+if stage == 'invalid':
+    if BAD_PAYLOAD == 'missing':
+        del payload['coverage']
+    else:
+        coverage[0]['input'] = 1
+raw = gzip.compress(encode(payload), mtime=0)
+manifest = encode(dict(schema=1, rule='connections-v1', source=source, run_id=run,
+                       events_bytes=len(raw), events_sha256=sha(raw)))
+pointer = encode(dict(rule='connections-v1', run_id=run, manifest_sha256=sha(manifest)))
+def cached(key, run, path, src):
+    if path == 'latest/manifest.json': return encode(core)
+    return None if stage == 'unavailable' else pointer
+with patch.object(v, 'core_source', return_value=commit):
+    v.panel(dict(mode='github', repo='fixture/' + BAD_PAYLOAD), core, 'US',
+            lambda src, path: manifest if path.endswith('manifest.json') else raw, cached, [])
+""".replace("BAD_PAYLOAD", repr(bad_payload))
+    app = AppTest.from_string(script).run()
+    assert not app.exception
+    for stage in ("invalid", "unavailable"):
+        app.radio[0].set_value(stage).run()
+        assert not app.exception
+        assert any("이전 정상 자료" in w.value for w in app.warning)
+        assert any("거래일 2026-11-27" in c.value for c in app.caption)
+
+
+def test_empty_sectors_can_open_an_independent_market_observation(monkeypatch):
+    monkeypatch.setenv("MARKET_INTELLIGENCE_ENABLED", "true")
+    app = AppTest.from_string("""
+import app
+import market_intelligence_view as v
+from unittest.mock import patch
+
+def fixture_panel(src, core, market, *args, **kwargs):
+    return v.render(dict(inputs=[dict(available_at='2026-11-27T22:00:00Z')], events=[], coverage=[
+        dict(market='US', input=0, session_date=None, quality='미확인', evaluated=0, reason='트랙 거래일 불일치'),
+    ]), market, current=False)
+
+with patch.object(v, 'panel', side_effect=fixture_panel):
+    app.tab_sectors(app.Bundle(man={}, summ={}))
+""").run()
+    assert not app.exception
+    app.radio(key="sec_mk").set_value("US").run()
+    assert any("트랙 거래일 불일치" in w.value for w in app.warning)
+    assert any("섹터 데이터가 없습니다" in i.value for i in app.info)
+
+
 def test_feature_flag_preserves_sector_output_and_cache_avoids_repeat_reads(monkeypatch):
     monkeypatch.delenv("MARKET_INTELLIGENCE_ENABLED", raising=False)
     app = AppTest.from_string("""
@@ -127,7 +204,7 @@ def sha(raw):
 sectors, history = fixture(5, 5)
 core = dict(run_id='synthetic-off-on', d_str='2026-09-09')
 commit, run = 'a' * 40, 'b' * 32
-source = dict(source_commit=commit, source_run_id=core['run_id'], source_manifest_hash=sha(encode(core)),
+source = dict(source_commit='d' * 40, source_run_id=core['run_id'], source_manifest_hash=sha(encode(core)),
               available_at='2026-09-09T08:00:00Z')
 result = dict(inputs=[source], events=[], coverage=[dict(market='KR', session_date='2026-09-09', input=0,
                                                        quality='정상', evaluated=2)])
@@ -181,6 +258,8 @@ st.text(json.dumps(dict(requests=len(reads), response_body_bytes=sum(reads))))
     app.run()
     assert not app.exception
     assert any("시장 신호 연결" in markdown.value for markdown in app.markdown)
+    assert not any("이전 정상 자료" in warning.value for warning in app.warning)
+    assert any("이 판본 화면 로드" in caption.value for caption in app.caption)
     cold = json.loads(app.text[-1].value)
     assert cold["requests"] == 5 and cold["response_body_bytes"] > 0
     assert [json.loads(chart.proto.spec) for chart in app.get("plotly_chart")] == before

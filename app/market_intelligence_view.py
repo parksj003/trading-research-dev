@@ -35,6 +35,65 @@ def core_source(key, run_id, _src):
     return response.json()[0]["sha"]
 
 
+@st.cache_data(ttl=120, max_entries=8, show_spinner=False)
+def _local_core_manifest(directory, commit):
+    return subprocess.check_output(["git", "-C", directory, "show", f"{commit}:./latest/manifest.json"])
+
+
+def _validate_observations(result, source):
+    inputs, coverage, events = (result[key] for key in ("inputs", "coverage", "events"))
+    if not all(isinstance(group, list) for group in (inputs, coverage, events)) or not inputs or not coverage:
+        raise ValueError("게시 자료 필수 목록 누락")
+    if inputs[-1] != source or any(
+        not isinstance(meta, dict)
+        or not all(isinstance(meta.get(key), str) and meta[key]
+                   for key in ("source_commit", "source_run_id", "source_manifest_hash"))
+        or "available_at" not in meta
+        or not isinstance(meta["available_at"] or meta.get("observed_at"), str)
+        for meta in inputs
+    ):
+        raise ValueError("입력 계보 불일치")
+
+    def input_ref(value):
+        return type(value) is int and 0 <= value < len(inputs)
+
+    coverage_keys = set()
+    for row in coverage:
+        index, market, day = (row[key] for key in ("input", "market", "session_date"))
+        if not input_ref(index) or market not in ("KR", "US") or not isinstance(row["quality"], str):
+            raise ValueError("평가 범위 입력 참조 오류")
+        if day is not None:
+            date.fromisoformat(day)
+        coverage_keys.add((index, market, day))
+    if {index for index, _, _ in coverage_keys} != set(range(len(inputs))):
+        raise ValueError("입력별 평가 범위 누락")
+
+    for event in events:
+        index, market, day = (event[key] for key in ("input", "market", "session_date"))
+        if not input_ref(index) or day is None or (index, market, day) not in coverage_keys:
+            raise ValueError("관찰 입력 참조 오류")
+        if not all(isinstance(event[key], str) for key in ("kind", "theme", "label", "quality", "persistence", "transition", "state")):
+            raise ValueError("관찰 상태 형식 오류")
+        if type(event["revision"]) is not int or event["condition"] is not None and type(event["condition"]) is not bool:
+            raise ValueError("관찰 판본 형식 오류")
+        evidence, summary = event["evidence"], event["summary"]
+        if (not isinstance(evidence, dict) or not isinstance(summary, list) or len(summary) != 4
+                or any(not isinstance(line, str) for line in summary)):
+            raise ValueError("관찰 근거 형식 오류")
+        if not isinstance(evidence["risk_flags"], list) or any(not isinstance(flag, str) for flag in evidence["risk_flags"]):
+            raise ValueError("관찰 위험 상태 형식 오류")
+        if event["kind"] == "A" and not isinstance(evidence.get("now"), dict):
+            raise ValueError("섹터 비교 근거 누락")
+        if "volume_valid" in evidence and not {"volume_expanded", "candidate_total"} <= evidence.keys():
+            raise ValueError("거래량 근거 누락")
+        withdrawal = evidence.get("withdraws_input")
+        if withdrawal is not None and (not input_ref(withdrawal) or (withdrawal, market, day) not in coverage_keys or withdrawal >= index):
+            raise ValueError("철회 입력 참조 오류")
+        if any(not isinstance(member.get(key), str) or not member[key]
+               for member in evidence.get("candidates", ()) for key in ("track", "ticker")):
+            raise ValueError("관찰 종목 식별자 오류")
+
+
 @st.cache_data(max_entries=4, ttl=300, show_spinner=False)
 def load_run(key, commit, rule, run, manifest_sha, _read):
     if rule != "connections-v1" or not re.fullmatch("[0-9a-f]{32}", run):
@@ -51,8 +110,7 @@ def load_run(key, commit, rule, run, manifest_sha, _read):
     if len(data) > 64_000_000:
         raise ValueError("게시 크기 한도 초과")
     result = json.loads(data)
-    if result["inputs"][-1] != man["source"]:
-        raise ValueError("입력 계보 불일치")
+    _validate_observations(result, man["source"])
     return result
 
 
@@ -60,16 +118,20 @@ def render(result, market, current=True, sectors=None, received_at=None):
     st.markdown("#### 시장 신호 연결")
     st.caption("기존 지표를 연결한 관찰 기록입니다. 매수 적격은 기존 종목 진단에서 확인하세요.")
     if received_at:
-        st.caption(f"관찰 산출물 게시 시각 미확인 · 이 화면 최초 수신 {received_at}")
+        st.caption(f"관찰 산출물 게시 시각 미확인 · 이 판본 화면 로드 {received_at}")
     market_coverage = [r for r in result["coverage"] if r["market"] == market]
     latest = market_coverage[-1] if market_coverage else {}
     pending = not latest.get("evaluated")
     if latest and pending:
-        timestamp = result["inputs"][latest["input"]]["available_at"]
+        source = result["inputs"][latest["input"]]
+        timing = (
+            f"코어 이용 가능 {source['available_at']}" if source["available_at"]
+            else f"푸시에서 존재 확인 {source.get('observed_at', '미확인')}"
+        )
         last_evaluated = latest.get("last_evaluated_session")
         previous = f" · 마지막 평가 거래일 {last_evaluated}" if last_evaluated else ""
         reason = latest.get("reason") or latest["quality"]
-        st.warning(f"최신 판본 평가 보류 · {reason} · 코어 이용 가능 {timestamp}{previous}")
+        st.warning(f"최신 판본 평가 보류 · {reason} · {timing}{previous}")
     coverage = {r["session_date"]: r for r in market_coverage if r["session_date"]}
     if not coverage:
         st.info("거래일 미확인 · 평가할 수 없습니다.")
@@ -167,33 +229,22 @@ def panel(src, core, market, read, cached_read, core_errors, sectors=None):
     memory = ("market-intelligence", key)
     reception = ("market-intelligence-reception", key)
     try:
-        pointer = cached_read(key, core["run_id"], "market_intelligence/latest.json", src)
+        core_run = core.get("run_id")
+        pointer = cached_read(key, core_run, "market_intelligence/latest.json", src)
         if not pointer and memory in st.session_state:
             raise ValueError("이전 정상 자료")
         if not pointer:
             st.caption("시장 신호 연결 게시물 없음")
             return
         pointer = json.loads(pointer)
-        commit = core_source(key, core["run_id"], src)
         result = load_run(
             key,
-            commit,
+            None,
             pointer["rule"],
             pointer["run_id"],
             pointer["manifest_sha256"],
             lambda p: read(src, p),
         )
-        meta = result["inputs"][-1]
-        current = (
-            not core_errors and commit == meta["source_commit"] and core["run_id"] == meta["source_run_id"]
-        )
-        if current:
-            raw = cached_read(key, commit, "latest/manifest.json", dict(src, branch=commit))
-            current = bool(
-                raw
-                and hashlib.sha256(raw).hexdigest() == meta["source_manifest_hash"]
-                and json.loads(raw) == core
-            )
         last_received = st.session_state.get(reception)
         if not last_received or last_received[0] != pointer["run_id"]:
             st.session_state[reception] = (pointer["run_id"], datetime.now(timezone.utc).isoformat(timespec="seconds"))
@@ -204,9 +255,28 @@ def panel(src, core, market, read, cached_read, core_errors, sectors=None):
             st.warning("관찰 게시 자료를 검증할 수 없습니다.")
             return
         current = False
+    else:
+        current = _matches_core(key, src, core, core_errors, result["inputs"][-1], cached_read)
     if not current:
         st.warning("이전 정상 자료만 표시 중 · 현재 코어와 혼합 비교를 보류합니다.")
     try:
         return render(result, market, current, sectors, st.session_state.get(reception, (None, None))[1])
     except (KeyError, ValueError, TypeError, IndexError):
         st.warning("관찰 게시 형식 확인 필요")
+
+
+def _matches_core(key, src, core, errors, meta, cached_read):
+    run = core.get("run_id")
+    if errors or not run or run != meta["source_run_id"] or not meta["available_at"]:
+        return False
+    try:
+        # The receipt pins the push tip. The app pins the commit that last changed
+        # the manifest. Both may describe the same publication bytes.
+        commit = core_source(key, run, src)
+        if src["mode"] == "local":
+            raw = _local_core_manifest(src["dir"], commit)
+        else:
+            raw = cached_read(key, commit, "latest/manifest.json", dict(src, branch=commit))
+        return bool(raw and hashlib.sha256(raw).hexdigest() == meta["source_manifest_hash"] and json.loads(raw) == core)
+    except (OSError, ValueError, TypeError, KeyError, IndexError, RuntimeError, requests.RequestException, subprocess.CalledProcessError):
+        return False
