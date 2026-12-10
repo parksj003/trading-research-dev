@@ -12,8 +12,9 @@ import re
 import subprocess
 import tempfile
 from collections import Counter, defaultdict
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 from functools import lru_cache
+from heapq import heappop, heappush
 from itertools import groupby
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -104,6 +105,15 @@ def source(repo, receipt, *, manifest_bytes=None, availability_proven=None):
         meta["source_config_hash"] = man["config_hash"]
     if receipt.get("before"):
         meta["source_previous_commit"] = receipt["before"]
+    if receipt.get("id") is not None:
+        meta["source_activity_id"] = receipt["id"]
+        meta["source_manifest_commit"] = subprocess.check_output(
+            ["git", "-C", repo, "log", "-1", "--format=%H", commit, "--", CORE_PATH + "manifest.json"], text=True,
+        ).strip()
+    if "evidence_at" in receipt:
+        meta["evidence_at"] = instant(receipt["evidence_at"]).isoformat()
+    if "first_observed_at" in receipt:
+        meta["first_observed_at"] = receipt["first_observed_at"]
     files = {}
     for name in ("summary.json", "sectors.csv", "candidates.csv"):
         data = _read_core(repo, commit, name)
@@ -169,6 +179,17 @@ def _latest_ready_session(market, generated_at):
     return day if close + timedelta(minutes=5) <= now else offset(market, day, -1)
 
 
+def _weekday_clock_reference(market, generated_at):
+    # Match the published core weekday diagnostic. Its value is checked separately
+    # from the authoritative exchange session and is allowed to name a holiday.
+    local = instant(generated_at).astimezone(ZoneInfo("Asia/Seoul" if market == "KR" else "America/New_York"))
+    close = time(15, 35) if market == "KR" else time(16, 5)
+    day = local.date() - timedelta(days=local.time() < close)
+    while day.weekday() >= 5:
+        day -= timedelta(days=1)
+    return day.isoformat()
+
+
 def snapshot(meta, files, market):
     day, _ = _market_session(meta, market)
     if not day:
@@ -186,13 +207,14 @@ def snapshot(meta, files, market):
             sectors[key] = row
     ok = {}
     ready_day = _latest_ready_session(market, meta["generated_at"])
+    reference_day = _weekday_clock_reference(market, meta["generated_at"])
     track_counts = Counter(row["sub_market"] for row in rows)
     for track in tracks:
         obs = summary.get("price_observation", {}).get("tracks", {}).get(track, {})
         reference = obs.get("clock_reference_date")
         # The core diagnostic follows a weekday clock. The exchange calendar resolves
         # holidays and early closes while the benchmark and candidate dates still apply.
-        diagnostic_consistent = bool(reference) and obs.get("session_unconfirmed") is (reference != day)
+        diagnostic_consistent = reference == reference_day and obs.get("session_unconfirmed") is (reference != day)
         ok[track] = (
             ready_day == regimes.get(track, {}).get("as_of") == day == obs.get("benchmark_as_of")
             and diagnostic_consistent
@@ -403,15 +425,32 @@ def summarize(kind, d, day):
     return [f"{d['comparison']} ~ {day} · {fact}", counter, d["limit"], follow]
 
 
+def _inputs_as_known(publications, inputs):
+    waiting = []
+    for meta, files in publications:
+        push_time = _input_time(meta)
+        index = len(inputs)
+        inputs.append(meta)
+        while waiting and waiting[0][0] <= push_time:
+            _, earlier, data = heappop(waiting)
+            yield earlier, inputs[earlier], data
+        known = instant(meta["evidence_at"]) if "evidence_at" in meta else push_time
+        if known > push_time:
+            heappush(waiting, (known, index, files))
+        else:
+            yield index, meta, files
+    while waiting:
+        _, index, files = heappop(waiting)
+        yield index, inputs[index], files
+
+
 def evaluate(publications):
     snapshots = defaultdict(dict)
     states = defaultdict(lambda: defaultdict(dict))
     market_coverage = defaultdict(dict)
     last_evaluated = {}
     events, coverage, inputs, samples = [], [], [], []
-    for meta, files in publications:
-        inputs.append(meta)
-        index = len(inputs) - 1
+    for index, meta, files in _inputs_as_known(publications, inputs):
         for market in TRACKS:
             verified = meta["available_at"] is not None
             s = snapshot(meta, files, market) if verified else None
@@ -550,7 +589,17 @@ def evaluate(publications):
                     ]
                     if groups:
                         samples.append([index, market, day, r["sub_market"], r["ticker"], groups])
-    return dict(
+    evidence = getattr(publications, "evidence", ())
+    if not inputs and evidence:
+        # A proved ordinary push can retract the only provisional input. Keep a
+        # pending view for the correction without evaluating or creating a revision.
+        last = evidence[-1]
+        inputs.append(dict(source_commit=last["after"], source_manifest_hash=last["manifest_hash"],
+                           source_run_id=last["run_id"], available_at=None, observed_at=last["timestamp"],
+                           source_activity_id=last["id"], receipt_disposition="unchanged"))
+        coverage.extend(dict(market=market, session_date=None, quality="미확인", input=0, evaluated=0,
+                             reason="일반 푸시 확인 · 관찰 게시 없음") for market in TRACKS)
+    result = dict(
         inputs=inputs,
         coverage=coverage,
         events=events,
@@ -582,6 +631,9 @@ def evaluate(publications):
             ],
         },
     )
+    if evidence:
+        result["receipt_evidence"] = evidence
+    return result
 
 
 def maturity(market, entry, through, observed, horizon=20):
@@ -614,13 +666,13 @@ def _input_lineage(result):
     markets = defaultdict(set)
     for row in result["coverage"]:
         markets[row["input"]].add(row["market"])
-    return [[digest(encode([
-        source["source_commit"], source["source_manifest_hash"], _input_time(source).isoformat(), sorted(markets[index]),
-    ])), source["available_at"] is not None] for index, source in enumerate(result["inputs"])]
+    return [[source["source_commit"], source["source_manifest_hash"], _input_time(source).isoformat(),
+             source.get("source_activity_id"), source["available_at"] is not None, source.get("source_previous_commit"),
+             sorted(markets[index])] for index, source in enumerate(result["inputs"])]
 
 
 def _preserved_lineage(directory, previous):
-    if "input_lineage" in previous:
+    if previous.get("lineage_version") == 2 and "input_lineage" in previous:
         return previous["input_lineage"]
     # Legacy runs have lineage only in the verified result body.
     raw = (directory / "events.json.gz").read_bytes()
@@ -633,10 +685,26 @@ def _preserved_lineage(directory, previous):
     return _input_lineage(json.loads(decoded))
 
 
-def _keeps_lineage(previous, current):
-    remaining = iter(current)
-    for fingerprint, verified in previous:
-        if not any(prior == fingerprint and (confirmed or not verified) for prior, confirmed in remaining):
+def _keeps_lineage(previous, current, evidence):
+    proofs = defaultdict(list)
+    for proof in evidence:
+        proofs[proof["after"], proof["manifest_hash"], proof["timestamp"]].append(proof)
+    start = 0
+    for old in previous:
+        after, manifest_hash, timestamp, activity_id, verified, before, markets = old
+        applicable = [proof for proof in proofs[after, manifest_hash, timestamp]
+                      if activity_id is None or proof["id"] == activity_id]
+        downgrade = not before and any(proof["disposition"] == "unconfirmed" for proof in applicable)
+        match = next((i for i in range(start, len(current)) if (
+            current[i][:3] == old[:3] and (activity_id is None or current[i][3] == activity_id)
+            and (not verified or current[i][4] or downgrade) and current[i][6] == markets
+        )), None)
+        if match is not None:
+            start = match + 1
+        elif not ((not verified or not before) and any(
+            proof["disposition"] == "unchanged" and proof["before"] and proof["previous_manifest_hash"] == manifest_hash
+            for proof in applicable
+        )):
             return False
     return True
 
@@ -651,6 +719,8 @@ def publish(result, root):
     if len(body) > 8_000_000:
         raise ValueError("observation payload exceeds compressed size limit")
     lineage = _input_lineage(result)
+    evidence = result.get("receipt_evidence", ())
+    knowledge_at = max([_input_time(result["inputs"][-1]), *(instant(row["evidence_at"]) for row in evidence)])
     run = digest(body + encode([RULE, CONFIG, lineage]))[:32]
     manifest = encode(
         dict(
@@ -659,7 +729,9 @@ def publish(result, root):
             config=CONFIG,
             run_id=run,
             source=result["inputs"][-1],
+            lineage_version=2,
             input_lineage=lineage,
+            knowledge_at=knowledge_at.isoformat(),
             events_sha256=digest(body),
             events_bytes=len(body),
         )
@@ -682,13 +754,10 @@ def publish(result, root):
             if digest(previous_manifest) != current["manifest_sha256"]:
                 raise ValueError("previous observation integrity failure")
             previous = json.loads(previous_manifest)
-            last_source = result["inputs"][-1]
-            previous_source = previous["source"]
-            previous_time = _input_time(previous_source)
-            last_time = _input_time(last_source)
-            if previous_time > last_time:
+            previous_time = instant(previous["knowledge_at"]) if "knowledge_at" in previous else _input_time(previous["source"])
+            if previous_time > knowledge_at:
                 raise ValueError("stale publication")
-            if not _keeps_lineage(_preserved_lineage(previous_dir, previous), lineage):
+            if not _keeps_lineage(_preserved_lineage(previous_dir, previous), lineage, evidence):
                 raise ValueError("previous observation lineage is incomplete or out of order")
         directory = root / "runs" / run
         directory.mkdir(parents=True, exist_ok=True)
@@ -703,25 +772,98 @@ def publish(result, root):
     return run
 
 
-def _ordered_receipts(receipts, head):
-    proved_tips = {r["after"] for r in receipts if r.get("before") is not None}
-    pending = {(r.get("before"), r["after"]): r for r in receipts
-               if r.get("before") is not None or r["after"] not in proved_tips}
-    if len(pending) > 1 and not any(before == head for before, _ in pending if head):
-        destinations = {after for _, after in pending}
-        starts = [edge for edge in pending if edge[0] not in destinations]
-        if len(starts) != 1:
+def _receipt_versions(receipts, cutoff):
+    """Merge attestations for one activity, with evidence visible only at its cutoff."""
+    identified, legacy = {}, {}
+    for receipt in receipts:
+        when = instant(receipt["timestamp"])
+        if when > cutoff:
+            continue
+        known = instant(receipt.get("evidence_at", receipt["timestamp"]))
+        if known > cutoff:
+            continue
+        if known < when:
+            raise ValueError("receipt evidence precedes its activity")
+        _validate_receipt(receipt)
+        activity_id = receipt.get("id")
+        if activity_id is None:
+            key = when, receipt["before"] if "before" in receipt else None, receipt["after"]
+            legacy[key] = receipt
+            continue
+        if type(activity_id) not in (int, str) or not activity_id:
+            raise ValueError("invalid activity ID")
+        identified.setdefault(activity_id, []).append((known, receipt))
+
+    for versions in identified.values():
+        versions.sort(key=lambda item: item[0])
+        known_at, first = versions[0]
+        merged = dict(first)
+        for known, version in versions[1:]:
+            if (instant(version["timestamp"]) != instant(first["timestamp"])
+                    or any(version[k] != first[k] for k in ("ref", "after", "activity_type"))):
+                raise ValueError("activity ID collision")
+            for key in ("before", "previous_activity_id"):
+                added = version.get(key)
+                if added is None:
+                    continue
+                if merged.get(key) not in (None, added):
+                    raise ValueError("activity ID collision")
+                if merged.get(key) is None:
+                    if known == known_at and "evidence_at" not in version:
+                        raise ValueError("receipt enrichment requires evidence_at")
+                    merged[key] = added
+                    known_at = max(known_at, known)
+        if known_at != instant(first["timestamp"]):
+            merged["evidence_at"] = known_at.isoformat()
+            merged["first_observed_at"] = versions[0][0].isoformat()
+        yield merged
+    yield from legacy.values()
+
+
+def _ordered_receipts(receipts, head, previous_id=None):
+    # Legacy duplicates can share an ID-less edge. A proved version describes
+    # that same delivery only when both records lack independent activity IDs.
+    legacy_proven = {r["after"] for r in receipts if r.get("id") is None and r.get("before") is not None}
+    pending = tuple(r for r in receipts if r.get("id") is not None
+                    or r.get("before") is not None or r["after"] not in legacy_proven)
+    if len(pending) == 1:
+        expected = pending[0].get("previous_activity_id")
+        if expected is not None and expected != previous_id:
             raise ValueError("cannot prove publication order")
-        head = starts[0][0]
-    while pending:
-        choices = [edge for edge in pending if edge[0] == head] if len(pending) > 1 else list(pending)
-        if len(choices) != 1:
+        return pending
+    if len(pending) > 64:
+        raise ValueError("cannot prove publication order within a timestamp batch")
+
+    # The provider activity ID identifies a push. Only ref transitions and
+    # independently attested predecessor IDs can order pushes in the same second.
+    if head is None or not any(r.get("before") == head for r in pending):
+        destinations = {r["after"] for r in pending}
+        roots = {r.get("before") for r in pending if r.get("before") not in destinations}
+        if len(roots) != 1:
             raise ValueError("cannot prove publication order")
-        edge = choices[0]
-        yield pending.pop(edge)
-        head = edge[1]
-        if pending and not any(before == head for before, _ in pending):
-            raise ValueError("cannot prove publication order")
+        head = next(iter(roots))
+
+    solutions, explored = [], 0
+
+    def search(remaining, tip, prior, ordered):
+        nonlocal explored
+        explored += 1
+        if explored > 10_000:
+            raise ValueError("cannot prove publication order within a timestamp batch")
+        if not remaining:
+            solutions.append(ordered)
+            return
+        for i, item in enumerate(remaining):
+            witness = item.get("previous_activity_id")
+            if item.get("before") == tip and (witness is None or witness == prior):
+                search(remaining[:i] + remaining[i+1:], item["after"], item.get("id"), (*ordered, item))
+                if len(solutions) > 1:
+                    return
+
+    search(pending, head, previous_id, ())
+    if len(solutions) != 1:
+        raise ValueError("cannot prove publication order")
+    return solutions[0]
 
 
 def _prior_manifest(repo, commit):
@@ -738,25 +880,58 @@ def _prior_manifest(repo, commit):
     return True, _read_core(repo, commit, "manifest.json") if tree.stdout else None
 
 
+class _Replay:
+    def __init__(self, repo, receipts, cutoff):
+        self.evidence = []
+        self._inputs = _replay(repo, receipts, cutoff, self.evidence)
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        return next(self._inputs)
+
+
 def replay(repo, receipts, cutoff):
-    head = head_manifest = None
-    seen_without_lineage = set()
-    ordered = sorted(receipts, key=lambda r: instant(r["timestamp"]))
+    return _Replay(repo, receipts, cutoff)
+
+
+def _replay(repo, receipts, cutoff, evidence):
+    head = head_manifest = previous_id = active_publication = None
+    seen_legacy = set()
+    ordered = sorted(_receipt_versions(receipts, cutoff), key=lambda r: instant(r["timestamp"]))
     for when, batch in groupby(ordered, key=lambda r: instant(r["timestamp"])):
-        if when > cutoff:
-            break
-        batch = list(batch)
-        for receipt in batch:
-            _validate_receipt(receipt)
-        for receipt in _ordered_receipts(batch, head):
+        for receipt in _ordered_receipts(list(batch), head, previous_id):
             after, before = receipt["after"], receipt.get("before")
-            if (after == head and before in (None, head)) or (before is None and after in seen_without_lineage):
+            activity_id = receipt.get("id")
+            if activity_id is None and before is None and after in seen_legacy:
                 continue
-            current = _read_core(repo, after, "manifest.json")
+            current = head_manifest if after == head else _read_core(repo, after, "manifest.json")
             known, previous = (True, head_manifest) if before and before == head else _prior_manifest(repo, before)
             changed = current != (previous if known else head_manifest)
-            head, head_manifest = after, current
-            seen_without_lineage.add(after)
+            if known:
+                disposition = "publication" if changed else "unchanged"
+            else:
+                disposition = "unconfirmed"
+            observed = when.isoformat()
+            known_at = instant(receipt.get("evidence_at", receipt["timestamp"])).isoformat()
+            # Identified deliveries and every correction retain their physical
+            # identity even when an unchanged push produces no observation input.
+            proof = dict(id=activity_id, timestamp=observed, evidence_at=known_at,
+                         before=before, after=after, manifest_hash=digest(current),
+                         previous_manifest_hash=digest(previous) if previous is not None else None,
+                         disposition=disposition, run_id=json.loads(current)["run_id"])
+            if disposition == "publication":
+                active_publication = [activity_id, after, observed]
+            elif disposition == "unchanged" and before == head and active_publication:
+                proof["same_publication"] = active_publication
+            else:
+                active_publication = None
+            if "first_observed_at" in receipt:
+                proof["first_observed_at"] = receipt["first_observed_at"]
+            evidence.append(proof)
+            head, head_manifest, previous_id = after, current, activity_id
+            seen_legacy.add(after)
             if changed:
                 yield source(repo, receipt, manifest_bytes=current, availability_proven=known)
 

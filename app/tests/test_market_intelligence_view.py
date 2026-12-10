@@ -116,7 +116,7 @@ render(dict(inputs=[dict(available_at='2026-11-27T22:00:00Z'), dict(available_at
     assert all(box.label != "현재 게시 종목 상세" for box in app.selectbox)
 
 
-@pytest.mark.parametrize("bad_payload", ["missing", "invalid-reference"])
+@pytest.mark.parametrize("bad_payload", ["missing", "invalid-reference", "partial-A"])
 def test_invalid_verified_bytes_cannot_displace_last_valid_observations(bad_payload):
     script = """
 import gzip
@@ -132,15 +132,20 @@ commit = 'a' * 40
 core = dict(run_id='sample')
 source = dict(source_commit=commit, source_run_id='sample', source_manifest_hash=sha(encode(core)),
               available_at='2026-11-27T22:00:00Z')
-stage = st.radio('Fixture', ['normal', 'invalid', 'unavailable'])
-run = ('b' if stage == 'normal' else 'c') * 32
-coverage = [dict(market='US', session_date='2026-11-27', input=0, quality='정상', evaluated=2)]
+stage = st.radio('Fixture', ['normal', 'invalid', 'unavailable', 'recovered'])
+run = {'normal': 'b', 'invalid': 'c', 'unavailable': 'c', 'recovered': 'd'}[stage] * 32
+day = '2026-11-30' if stage == 'recovered' else '2026-11-27'
+coverage = [dict(market='US', session_date=day, input=0, quality='정상', evaluated=2)]
 payload = dict(inputs=[source], coverage=coverage, events=[])
 if stage == 'invalid':
     if BAD_PAYLOAD == 'missing':
         del payload['coverage']
-    else:
+    elif BAD_PAYLOAD == 'invalid-reference':
         coverage[0]['input'] = 1
+    else:
+        payload['events'] = [dict(market='US', session_date='2026-11-27', input=0, kind='A', theme='Theme', label='Sector',
+            quality='정상', persistence='초기', transition='신규', state='진행', revision=1, condition=True,
+            evidence=dict(risk_flags=[], now={}, one_session_change=dict(median_rs=3)), summary=['a', 'b', 'c', 'd'])]
 raw = gzip.compress(encode(payload), mtime=0)
 manifest = encode(dict(schema=1, rule='connections-v1', source=source, run_id=run,
                        events_bytes=len(raw), events_sha256=sha(raw)))
@@ -159,6 +164,9 @@ with patch.object(v, 'core_source', return_value=commit):
         assert not app.exception
         assert any("이전 정상 자료" in w.value for w in app.warning)
         assert any("거래일 2026-11-27" in c.value for c in app.caption)
+    app.radio[0].set_value("recovered").run()
+    assert not app.exception
+    assert any("거래일 2026-11-30" in c.value for c in app.caption)
 
 
 def test_empty_sectors_can_open_an_independent_market_observation(monkeypatch):
@@ -180,6 +188,29 @@ with patch.object(v, 'panel', side_effect=fixture_panel):
     app.radio(key="sec_mk").set_value("US").run()
     assert any("트랙 거래일 불일치" in w.value for w in app.warning)
     assert any("섹터 데이터가 없습니다" in i.value for i in app.info)
+
+
+def test_restored_manifest_does_not_reconnect_an_old_activity(monkeypatch):
+    import market_intelligence_view as view
+
+    core = dict(run_id="old")
+    raw = json.dumps(core).encode()
+    a, b, memo = (c * 40 for c in "abc")
+    records = [dict(id=5, before="0" * 40, after=a, activity_type="push", timestamp="2026-11-27T22:00:00Z")]
+    monkeypatch.setattr(view, "core_source", lambda *args: a)
+    monkeypatch.setattr(view, "core_activity", lambda *args: records, raising=False)
+    meta = dict(source_run_id="old", source_commit=a, source_manifest_commit=a, source_activity_id=5,
+                available_at="2026-11-27T22:00:00Z", source_manifest_hash=hashlib.sha256(raw).hexdigest())
+    src = dict(mode="github", branch="main")
+    args = ("fixture", src, core, [], meta, lambda *_: raw)
+    assert view._matches_core(*args)
+    records.insert(0, dict(id=9, before=a, after=memo, activity_type="push", timestamp="2026-11-27T22:01:00Z"))
+    assert view._matches_core(*args)
+    records[:0] = [dict(id=11, before=b, after=a, activity_type="force_push", timestamp="2026-11-27T22:03:00Z"),
+                   dict(id=10, before=memo, after=b, activity_type="push", timestamp="2026-11-27T22:02:00Z")]
+    assert not view._matches_core(*args)
+    restored = dict(meta, source_activity_id=11, available_at=records[0]["timestamp"])
+    assert view._matches_core("fixture", src, core, [], restored, lambda *_: raw)
 
 
 def test_feature_flag_preserves_sector_output_and_cache_avoids_repeat_reads(monkeypatch):
@@ -204,7 +235,8 @@ def sha(raw):
 sectors, history = fixture(5, 5)
 core = dict(run_id='synthetic-off-on', d_str='2026-09-09')
 commit, run = 'a' * 40, 'b' * 32
-source = dict(source_commit='d' * 40, source_run_id=core['run_id'], source_manifest_hash=sha(encode(core)),
+source = dict(source_commit='d' * 40, source_manifest_commit=commit, source_activity_id=8,
+              source_run_id=core['run_id'], source_manifest_hash=sha(encode(core)),
               available_at='2026-09-09T08:00:00Z')
 result = dict(inputs=[source], events=[], coverage=[dict(market='KR', session_date='2026-09-09', input=0,
                                                        quality='정상', evaluated=2)])
@@ -224,7 +256,10 @@ class Response:
 
 reads = []
 def download(url, **kwargs):
-    if url.endswith('/commits'):
+    if url.endswith('/activity'):
+        raw = encode([dict(id=8, after=source['source_commit'], before='0'*40,
+                           activity_type='push', timestamp=source['available_at'])])
+    elif url.endswith('/commits'):
         raw = encode([dict(sha=commit)])
     else:
         path = url.split('/contents/synthetic/', 1)[1]
@@ -261,8 +296,9 @@ st.text(json.dumps(dict(requests=len(reads), response_body_bytes=sum(reads))))
     assert not any("이전 정상 자료" in warning.value for warning in app.warning)
     assert any("이 판본 화면 로드" in caption.value for caption in app.caption)
     cold = json.loads(app.text[-1].value)
-    assert cold["requests"] == 5 and cold["response_body_bytes"] > 0
+    assert cold["requests"] == 6 and cold["response_body_bytes"] > 0
     assert [json.loads(chart.proto.spec) for chart in app.get("plotly_chart")] == before
     app.run()
     assert not app.exception
-    assert json.loads(app.text[-1].value) == {"requests": 0, "response_body_bytes": 0}
+    warm = json.loads(app.text[-1].value)
+    assert warm["requests"] == 1 and 0 < warm["response_body_bytes"] < cold["response_body_bytes"]

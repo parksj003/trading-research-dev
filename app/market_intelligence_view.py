@@ -4,8 +4,8 @@ import gzip
 import hashlib
 import io
 import json
+import math
 import re
-import subprocess
 from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 
@@ -21,10 +21,6 @@ def checked(raw, expected):
 
 @st.cache_data(ttl=120, max_entries=8, show_spinner=False)
 def core_source(key, run_id, _src):
-    if _src["mode"] == "local":
-        return subprocess.check_output(
-            ["git", "-C", _src["dir"], "log", "-1", "--format=%H", "--", "latest/manifest.json"], text=True
-        ).strip()
     response = requests.get(
         f"https://api.github.com/repos/{_src['repo']}/commits",
         params={"sha": _src["branch"], "path": _src["root"] + "/latest/manifest.json", "per_page": 1},
@@ -35,9 +31,39 @@ def core_source(key, run_id, _src):
     return response.json()[0]["sha"]
 
 
-@st.cache_data(ttl=120, max_entries=8, show_spinner=False)
-def _local_core_manifest(directory, commit):
-    return subprocess.check_output(["git", "-C", directory, "show", f"{commit}:./latest/manifest.json"])
+def core_activity(src):
+    # A restored branch can return to the same SHA and run ID. Read current ref
+    # activity even on a warm run cache so restoration cannot inherit its proof.
+    branch = src["branch"]
+    response = requests.get(
+        f"https://api.github.com/repos/{src['repo']}/activity",
+        params={"ref": branch if branch.startswith("refs/heads/") else "refs/heads/" + branch,
+                "direction": "desc", "per_page": 100},
+        headers={"Authorization": "Bearer " + src["token"]},
+        timeout=(5, 15),
+    )
+    response.raise_for_status()
+    return response.json()
+
+
+def _activity_tip(activities, meta):
+    expected = meta["source_activity_id"]
+    available = datetime.fromisoformat(meta["available_at"])
+    window = [(datetime.fromisoformat(row["timestamp"]), row) for row in activities]
+    window = sorted((step for step in window if step[0] >= available), key=lambda step: step[0])
+    if not window or len({when for when, _ in window}) != len(window):
+        return None
+    when, source = window[0]
+    if when != available or source["id"] != expected or source["after"] != meta["source_commit"]:
+        return None
+    if len({row["id"] for _, row in window}) != len(window):
+        return None
+    tip = source["after"]
+    for _, row in window[1:]:
+        if row["activity_type"] != "push" or row["before"] != tip:
+            return None
+        tip = row["after"]
+    return tip
 
 
 def _validate_observations(result, source):
@@ -53,18 +79,29 @@ def _validate_observations(result, source):
         for meta in inputs
     ):
         raise ValueError("입력 계보 불일치")
+    for meta in inputs:
+        timing = meta["available_at"] if meta["available_at"] is not None else meta["observed_at"]
+        if datetime.fromisoformat(timing).utcoffset() is None:
+            raise ValueError("입력 시각의 시간대 누락")
 
     def input_ref(value):
         return type(value) is int and 0 <= value < len(inputs)
 
-    coverage_keys = set()
+    coverage_keys = {}
+    covered_markets = set()
     for row in coverage:
         index, market, day = (row[key] for key in ("input", "market", "session_date"))
         if not input_ref(index) or market not in ("KR", "US") or not isinstance(row["quality"], str):
             raise ValueError("평가 범위 입력 참조 오류")
+        if (index, market) in covered_markets:
+            raise ValueError("입력별 중복 평가 범위")
+        covered_markets.add((index, market))
         if day is not None:
             date.fromisoformat(day)
-        coverage_keys.add((index, market, day))
+        prior = row.get("supersedes_input")
+        if prior is not None and (not input_ref(prior) or (prior, market, day) not in coverage_keys):
+            raise ValueError("평가 범위 이전 판본 참조 오류")
+        coverage_keys[index, market, day] = len(coverage_keys)
     if {index for index, _, _ in coverage_keys} != set(range(len(inputs))):
         raise ValueError("입력별 평가 범위 누락")
 
@@ -74,7 +111,8 @@ def _validate_observations(result, source):
             raise ValueError("관찰 입력 참조 오류")
         if not all(isinstance(event[key], str) for key in ("kind", "theme", "label", "quality", "persistence", "transition", "state")):
             raise ValueError("관찰 상태 형식 오류")
-        if type(event["revision"]) is not int or event["condition"] is not None and type(event["condition"]) is not bool:
+        if (event["kind"] not in ("A", "B", "C") or type(event["revision"]) is not int or event["revision"] < 1
+                or event["condition"] is not None and type(event["condition"]) is not bool):
             raise ValueError("관찰 판본 형식 오류")
         evidence, summary = event["evidence"], event["summary"]
         if (not isinstance(evidence, dict) or not isinstance(summary, list) or len(summary) != 4
@@ -82,12 +120,20 @@ def _validate_observations(result, source):
             raise ValueError("관찰 근거 형식 오류")
         if not isinstance(evidence["risk_flags"], list) or any(not isinstance(flag, str) for flag in evidence["risk_flags"]):
             raise ValueError("관찰 위험 상태 형식 오류")
-        if event["kind"] == "A" and not isinstance(evidence.get("now"), dict):
-            raise ValueError("섹터 비교 근거 누락")
+        if event["kind"] == "A":
+            now, daily = evidence.get("now"), evidence.get("one_session_change", {})
+            if not isinstance(now, dict) or not isinstance(daily, dict):
+                raise ValueError("섹터 비교 근거 누락")
+            for value in (now.get("rs_delta_4w"), daily.get("median_rs")):
+                if value is not None and (type(value) not in (int, float) or not math.isfinite(value)):
+                    raise ValueError("섹터 비교 근거 형식 오류")
+            if daily.get("median_rs") is not None and date.fromisoformat(evidence["previous_session"]) >= date.fromisoformat(day):
+                raise ValueError("이전 세션 비교일 오류")
         if "volume_valid" in evidence and not {"volume_expanded", "candidate_total"} <= evidence.keys():
             raise ValueError("거래량 근거 누락")
         withdrawal = evidence.get("withdraws_input")
-        if withdrawal is not None and (not input_ref(withdrawal) or (withdrawal, market, day) not in coverage_keys or withdrawal >= index):
+        if withdrawal is not None and (not input_ref(withdrawal) or (withdrawal, market, day) not in coverage_keys
+                                       or coverage_keys[withdrawal, market, day] >= coverage_keys[index, market, day]):
             raise ValueError("철회 입력 참조 오류")
         if any(not isinstance(member.get(key), str) or not member[key]
                for member in evidence.get("candidates", ()) for key in ("track", "ticker")):
@@ -120,7 +166,7 @@ def render(result, market, current=True, sectors=None, received_at=None):
     if received_at:
         st.caption(f"관찰 산출물 게시 시각 미확인 · 이 판본 화면 로드 {received_at}")
     market_coverage = [r for r in result["coverage"] if r["market"] == market]
-    latest = market_coverage[-1] if market_coverage else {}
+    latest = max(market_coverage, key=lambda row: row["input"], default={})
     pending = not latest.get("evaluated")
     if latest and pending:
         source = result["inputs"][latest["input"]]
@@ -191,6 +237,8 @@ def render(result, market, current=True, sectors=None, received_at=None):
     st.caption(
         f"당시 코어 이용 가능 {result['inputs'][r['input']]['available_at']} · 판본 {r['revision']} · {r['quality']} · {r['persistence']}"
     )
+    if (verified_at := result["inputs"][r["input"]].get("evidence_at")) is not None:
+        st.caption(f"계보 확인 {verified_at}")
     if r["kind"] == "A":
         daily = evidence.get("one_session_change", {}).get("median_rs")
         if daily is not None:
@@ -269,14 +317,18 @@ def _matches_core(key, src, core, errors, meta, cached_read):
     run = core.get("run_id")
     if errors or not run or run != meta["source_run_id"] or not meta["available_at"]:
         return False
+    if src["mode"] != "github" or not meta.get("source_activity_id") or not meta.get("source_manifest_commit"):
+        return False
     try:
-        # The receipt pins the push tip. The app pins the commit that last changed
-        # the manifest. Both may describe the same publication bytes.
-        commit = core_source(key, run, src)
-        if src["mode"] == "local":
-            raw = _local_core_manifest(src["dir"], commit)
-        else:
-            raw = cached_read(key, commit, "latest/manifest.json", dict(src, branch=commit))
+        # Compare the observed activity first, then verify that later ordinary
+        # pushes left the manifest untouched at the independently pinned tip.
+        tip = _activity_tip(core_activity(src), meta)
+        if not tip:
+            return False
+        commit = core_source(key, tip, dict(src, branch=tip))
+        if commit != meta["source_manifest_commit"]:
+            return False
+        raw = cached_read(key, commit, "latest/manifest.json", dict(src, branch=commit))
         return bool(raw and hashlib.sha256(raw).hexdigest() == meta["source_manifest_hash"] and json.loads(raw) == core)
-    except (OSError, ValueError, TypeError, KeyError, IndexError, RuntimeError, requests.RequestException, subprocess.CalledProcessError):
+    except (OSError, ValueError, TypeError, KeyError, IndexError, RuntimeError, requests.RequestException):
         return False

@@ -189,6 +189,33 @@ def test_core_weekday_clock_does_not_override_confirmed_us_early_close():
         assert bool(events(mi.evaluate([(meta, files)]), "B")) is expected
 
 
+def test_impossible_reference_day_keeps_early_close_pending():
+    meta, files = publication("2026-11-27")
+    meta["generated_at"] = "2026-11-27T18:10:00Z"
+    for track in files["summary.json"]["price_observation"]["tracks"].values():
+        track.update(clock_reference_date="2099-01-01", session_unconfirmed=True)
+    result = mi.evaluate([(meta, files)])
+    assert not events(result, "B")
+    assert result["coverage"][-1]["evaluated"] == 0
+
+
+@pytest.mark.parametrize(("day", "generated"), [
+    ("2026-11-25", "2026-11-26T22:05:00Z"),
+    ("2026-03-09", "2026-03-09T20:10:00Z"),
+    ("2026-11-27", "2026-11-28T02:00:00Z"),
+])
+def test_core_diagnostic_and_exchange_agree_across_clock_boundaries(day, generated):
+    import pandas as pd
+    from watchlist.analysis_report import price_observation
+
+    meta, files = publication(day)
+    meta["generated_at"] = generated
+    meta["available_at"] = generated
+    summary = files["summary.json"]
+    summary["price_observation"] = price_observation(summary["regimes"], pd.DataFrame(files["candidates.csv"]), generated)
+    assert events(mi.evaluate([(meta, files)]), "B")[0]["session_date"] == day
+
+
 def test_disappearing_sector_is_unverified_until_it_is_seen_again():
     first = publication("2026-11-27")
     missing = publication("2026-11-30")
@@ -435,4 +462,133 @@ def test_original_files_and_pinned_publication_contract(tmp_path):
     with pytest.raises(ValueError, match="source integrity"):
         mi.source(tmp_path, damaged)
     receipts = [receipt, unchanged, correction, restoration, damaged]
-    assert mi.evaluate(mi.replay(tmp_path, receipts, cutoff)) == mi.evaluate(pubs)
+    expected = mi.evaluate(mi.replay(tmp_path, receipts[:-1], cutoff))
+    assert mi.evaluate(mi.replay(tmp_path, receipts, cutoff)) == expected
+
+
+@pytest.fixture
+def publication_git(tmp_path):
+    import csv
+    import io
+    import subprocess
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", tmp_path, *args], text=True).strip()
+
+    git("init", "-q")
+    latest = tmp_path / mi.CORE_PATH
+    latest.mkdir(parents=True)
+
+    def commit(label, day=None):
+        if day:
+            meta, files = publication(day)
+            files["summary.json"]["d_str"] = day
+            spec = {}
+            for name, data in files.items():
+                if name.endswith(".csv"):
+                    stream = io.StringIO()
+                    writer = csv.DictWriter(stream, fieldnames=list(data[0]))
+                    writer.writeheader()
+                    writer.writerows(data)
+                    raw = stream.getvalue().encode()
+                else:
+                    raw = mi.encode(data)
+                (latest / name).write_bytes(raw)
+                spec[name] = dict(bytes=len(raw), rows=len(data), sha256=mi.digest(raw))
+            (latest / "manifest.json").write_bytes(mi.encode(dict(
+                run_id=label, as_of=meta["as_of"], generated_at=meta["generated_at"], d_str=day, files=spec,
+            )))
+        else:
+            (tmp_path / "note").write_text(label)
+        git("add", ".")
+        git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", label)
+        return git("rev-parse", "HEAD")
+
+    return commit
+
+
+def activity(id, after, before=None, at="2026-11-27T22:10:00Z", **extra):
+    result = dict(id=id, after=after, timestamp=at, ref="refs/heads/main", activity_type="push", **extra)
+    if before:
+        result["before"] = before
+    return result
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_late_unchanged_receipt_corrects_lineage_and_preserves_past_cutoff(tmp_path, publication_git, legacy):
+    core = publication_git("core", "2026-11-27")
+    memo = publication_git("memo")
+    later = publication_git("later", "2026-11-30")
+    original = activity(42, memo)
+    proved = dict(original, before=core, evidence_at="2026-11-28T00:30:00Z")
+    first = activity(41, core, "0" * 40, at="2026-11-27T22:05:00Z",
+                     evidence_at="2026-11-28T00:30:00Z")
+    next_day = activity(43, later, memo, at="2026-11-30T22:05:00Z")
+    older = mi.instant("2026-11-27T22:15:00Z")
+    root = tmp_path / "observations"
+    pending = mi.evaluate(mi.replay(tmp_path, [original], older))
+    if legacy:
+        pending["inputs"][0]["available_at"] = pending["inputs"][0].pop("observed_at")
+    old_run = mi.publish(pending, root)
+    previous = (root / "latest.json").read_bytes()
+    rows = [next_day, proved, first, original]
+    now = mi.instant("2026-11-30T22:15:00Z")
+    as_of_before_evidence = mi.evaluate(mi.replay(tmp_path, rows, older))
+    assert as_of_before_evidence == mi.evaluate(mi.replay(tmp_path, [original], older))
+    corrected = mi.evaluate(mi.replay(tmp_path, rows, now))
+    assert [meta["source_commit"] for meta in corrected["inputs"]] == [core, later]
+    proof = next(proof for proof in corrected["receipt_evidence"] if proof["after"] == memo)
+    assert proof["disposition"] == "unchanged" and proof["same_publication"][:2] == [41, core]
+    latest = mi.publish(corrected, root)
+    assert latest != old_run
+    assert mi.publish(corrected, root) == latest
+    assert (root / "runs" / old_run / "manifest.json").is_file()
+    mi._atomic_write(root / "latest.json", previous)
+    assert json.loads((root / "latest.json").read_bytes())["run_id"] == old_run
+    assert mi.publish(corrected, root) == latest
+
+
+def test_equal_second_pushes_keep_activity_identity_and_require_order(tmp_path, publication_git):
+    a = publication_git("A", "2026-11-27")
+    b = publication_git("B", "2026-11-27")
+    first = activity(1, a, "0" * 40, at="2026-11-27T22:05:00Z")
+    out = activity(16, b, a)
+    restore = activity(7, a, b, previous_activity_id=16)
+    repeat = activity(3, b, a, previous_activity_id=7)
+    t = mi.instant(out["timestamp"])
+    root = tmp_path / "out"
+    mi.publish(mi.evaluate(mi.replay(tmp_path, [first], t)), root)
+    pointer = (root / "latest.json").read_bytes()
+    with pytest.raises(ValueError, match="publication order"):
+        mi.evaluate(mi.replay(tmp_path, [first, out, activity(7, a, b), activity(3, b, a)], t))
+    assert (root / "latest.json").read_bytes() == pointer
+    result = mi.evaluate(mi.replay(tmp_path, [repeat, out, first, restore, out, repeat], t))
+    assert [x["source_activity_id"] for x in result["inputs"]] == [1, 16, 7, 3]
+    assert [x["source_commit"] for x in result["inputs"]] == [a, b, a, b]
+    mi.publish(result, root)
+    with pytest.raises(ValueError, match="activity ID collision"):
+        mi.evaluate(mi.replay(tmp_path, [first, out, dict(out, after=a)], t))
+
+
+def test_legacy_timestamp_downgrade_preserves_cutoff_and_later_publication(tmp_path, publication_git):
+    old = publication_git("old", "2026-11-25")
+    current = publication_git("current", "2026-11-27")
+    unproven = activity(25, old, at="2026-11-25T22:05:00Z")
+    provisional = mi.evaluate(mi.replay(tmp_path, [unproven], mi.instant(unproven["timestamp"])))
+    meta = provisional["inputs"][0]
+    meta["available_at"] = meta.pop("observed_at")
+    meta.pop("source_activity_id")
+    root = tmp_path / "out"
+    mi.publish(provisional, root)
+    pointer = root / "latest.json"
+    last = activity(27, current, old)
+    cutoff = mi.instant("2026-11-30T22:00:00Z")
+    corrected = mi.evaluate(mi.replay(tmp_path, [unproven, last], cutoff))
+    assert [m["available_at"] is None for m in corrected["inputs"]] == [True, False]
+    saved = mi.publish(corrected, root)
+    assert json.loads(pointer.read_bytes())["run_id"] == saved
+
+    later_proof = dict(unproven, before="0" * 40, evidence_at="2026-11-30T18:00:00Z")
+    retrospective = mi.evaluate(mi.replay(tmp_path, [unproven, last, later_proof], cutoff))
+    assert next(e["transition"] for e in events(retrospective, "B") if e["session_date"] == "2026-11-27") == "신규"
+    assert mi.publish(retrospective, root)
