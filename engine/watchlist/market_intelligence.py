@@ -1,4 +1,4 @@
-"""Offline observations from immutable core publications and GitHub push receipts."""
+"""Capture verified observations from pinned core publications."""
 
 import argparse
 import csv
@@ -114,6 +114,10 @@ def source(repo, receipt, *, manifest_bytes=None, availability_proven=None):
         meta["evidence_at"] = instant(receipt["evidence_at"]).isoformat()
     if "first_observed_at" in receipt:
         meta["first_observed_at"] = receipt["first_observed_at"]
+    return meta, _core_files(repo, commit, man)
+
+
+def _core_files(repo, commit, man):
     files = {}
     for name in ("summary.json", "sectors.csv", "candidates.csv"):
         data = _read_core(repo, commit, name)
@@ -137,7 +141,7 @@ def source(repo, receipt, *, manifest_bytes=None, availability_proven=None):
         k in summary and summary[k] != man.get(k) for k in ("run_id", "config_hash")
     ):
         raise ValueError("manifest / summary mismatch")
-    return meta, files
+    return files
 
 
 @lru_cache(maxsize=4096)
@@ -444,18 +448,58 @@ def _inputs_as_known(publications, inputs):
         yield index, inputs[index], files
 
 
-def evaluate(publications):
+def _phase_checkpoint(snapshots, states, market_coverage, segments, gaps):
+    saved_snapshots, saved_states, saved_coverage = [], [], []
+    for market in TRACKS:
+        history = snapshots[market]
+        if history:
+            last_day = max(history)
+            start = offset(market, last_day, -CONFIG["lag"])
+            for day, snapshot_data in history.items():
+                if day >= start:
+                    comparison = {key: snapshot_data[key] for key in ("day", "meta", "ok", "regimes")}
+                    comparison["sectors"] = list(snapshot_data["sectors"].values())
+                    saved_snapshots.append([market, day, comparison])
+            state_start = offset(market, last_day, -2)
+            for key, past in states[market].items():
+                recent = {day: value for day, value in past.items() if day >= state_start}
+                if recent:
+                    saved_states.append([market, list(key), recent])
+        if market_coverage[market]:
+            saved_coverage.append(market_coverage[market][max(market_coverage[market])])
+    return dict(snapshots=saved_snapshots, states=saved_states, coverage=saved_coverage, segments=segments, gaps=gaps)
+
+
+def evaluate(publications, *, phase_prior=None, gap_reason=None):
+    phase = phase_prior is not None
+    prior = phase_prior or {}
+    checkpoint = prior.get("phase_checkpoint", {})
     snapshots = defaultdict(dict)
     states = defaultdict(lambda: defaultdict(dict))
     market_coverage = defaultdict(dict)
     last_evaluated = {}
-    events, coverage, inputs, samples = [], [], [], []
+    for market, day, data in checkpoint.get("snapshots", ()):
+        snapshots[market][day] = dict(data, sectors={(row["macro_theme"], row["sector"]): row for row in data["sectors"]})
+    for market, key, days in checkpoint.get("states", ()):
+        states[market][tuple(key)] = dict(days)
+    for row in checkpoint.get("coverage", ()):
+        market_coverage[row["market"]][row["session_date"]] = row
+    for row in prior.get("coverage", ()):
+        if row.get("last_evaluated_session"):
+            last_evaluated[row["market"]] = row["last_evaluated_session"]
+    segments = dict(checkpoint.get("segments", {}))
+    gaps = dict(checkpoint.get("gaps", {}))
+    events, coverage, inputs, samples = (list(prior.get(k, ())) for k in ("events", "coverage", "inputs", "comparison_samples"))
     for index, meta, files in _inputs_as_known(publications, inputs):
         for market in TRACKS:
-            verified = meta["available_at"] is not None
+            verified = meta["available_at"] is not None or phase and bool(meta.get("verified_at"))
             s = snapshot(meta, files, market) if verified else None
             if not s:
                 reason = _market_session(meta, market)[1] if verified else "코어 최초 이용 시각 미확인"
+                if phase:
+                    snapshots[market].clear()
+                    states[market].clear()
+                    gaps[market] = reason
                 coverage.append(
                     dict(market=market, session_date=None, quality="미확인", input=index, evaluated=0,
                          reason=reason, last_evaluated_session=last_evaluated.get(market))
@@ -463,6 +507,21 @@ def evaluate(publications):
                 continue
             day = s["day"]
             history = snapshots[market]
+            gap = None
+            if phase:
+                pending_gap = gaps.pop(market, None)
+                gap = gap_reason or pending_gap
+                last = max(history, default=None)
+                if last and day not in (last, offset(market, last, 1)):
+                    gap = gap or "연속 거래일 관찰 공백"
+                if not all(s["ok"].values()):
+                    gap = gap or "트랙 가격 기준 미확인"
+                    gaps[market] = "앞선 트랙 가격 기준 미확인"
+                if gap:
+                    history.clear()
+                    states[market].clear()
+                if gap or market not in segments:
+                    segments[market] = index
             previous_revision = history.get(day)
             previous_coverage = market_coverage[market].get(day, {})
             rev = 1 + previous_coverage.get("revision", 0)
@@ -490,12 +549,18 @@ def evaluate(publications):
                 revision=rev,
                 input=index,
                 quality="지연" if not all(s["ok"].values()) else "부분 확인" if unknown else "정상",
-                supersedes_input=previous_coverage.get("input"),
+                supersedes_input=None if gap else previous_coverage.get("input"),
                 unknown=unknown,
                 evaluated=evaluated,
                 last_evaluated_session=last_evaluated.get(market),
                 unverified=[list(key) for key, hit, _ in results if hit is None],
             )
+            if gap:
+                record["gap_before"] = gap
+            if phase and baseline is None:
+                record["period_comparison_pending"] = True
+            if phase and not evaluated:
+                record["reason"] = "확정 가격 또는 비교 근거 부족"
             coverage.append(record)
             market_coverage[market][day] = record
             for key, hit, evidence in results:
@@ -515,7 +580,7 @@ def evaluate(publications):
                         for k, value in prior.items()
                         if value is not None and evidence["now"][k] is not None
                     }
-                identity = digest(encode([RULE, market, *key]))[:24]
+                identity = digest(encode([RULE, market, *key, segments[market]] if phase else [RULE, market, *key]))[:24]
                 past = states[market][key]
                 earlier = max((date for date in past if date < day), default=None)
                 last = past.get(earlier, {})
@@ -589,7 +654,7 @@ def evaluate(publications):
                     ]
                     if groups:
                         samples.append([index, market, day, r["sub_market"], r["ticker"], groups])
-    evidence = getattr(publications, "evidence", ())
+    evidence = getattr(publications, "evidence", prior.get("receipt_evidence", ()))
     if not inputs and evidence:
         # A proved ordinary push can retract the only provisional input. Keep a
         # pending view for the correction without evaluating or creating a revision.
@@ -633,6 +698,8 @@ def evaluate(publications):
     )
     if evidence:
         result["receipt_evidence"] = evidence
+    if phase:
+        result["phase_checkpoint"] = _phase_checkpoint(snapshots, states, market_coverage, segments, gaps)
     return result
 
 
@@ -658,8 +725,19 @@ def _atomic_write(path, raw):
         temporary.unlink(missing_ok=True)
 
 
+def _write_run(root, run, body, manifest):
+    directory = root / "runs" / run
+    directory.mkdir(parents=True, exist_ok=True)
+    for name, raw in (("events.json.gz", body), ("manifest.json", manifest)):
+        path = directory / name
+        if not path.exists():
+            _atomic_write(path, raw)
+        if path.read_bytes() != raw:
+            raise ValueError("immutable run integrity failure")
+
+
 def _input_time(source):
-    return instant(source["available_at"] or source["observed_at"])
+    return instant(source["available_at"] or source.get("observed_at") or source["verified_at"])
 
 
 def _input_lineage(result):
@@ -759,14 +837,7 @@ def publish(result, root):
                 raise ValueError("stale publication")
             if not _keeps_lineage(_preserved_lineage(previous_dir, previous), lineage, evidence):
                 raise ValueError("previous observation lineage is incomplete or out of order")
-        directory = root / "runs" / run
-        directory.mkdir(parents=True, exist_ok=True)
-        for name, raw in (("events.json.gz", body), ("manifest.json", manifest)):
-            path = directory / name
-            if not path.exists():
-                _atomic_write(path, raw)
-            if path.read_bytes() != raw:
-                raise ValueError("immutable run integrity failure")
+        _write_run(root, run, body, manifest)
         if current_pointer != pointer:
             _atomic_write(latest, pointer)
     return run
@@ -936,14 +1007,146 @@ def _replay(repo, receipts, cutoff, evidence):
                 yield source(repo, receipt, manifest_bytes=current, availability_proven=known)
 
 
+def _read_bounded(stream, maximum):
+    content = bytearray()
+    while chunk := stream.read(min(262_144, maximum + 1 - len(content))):
+        content.extend(chunk)
+        if len(content) > maximum:
+            raise ValueError("previous observation size limit")
+    return content
+
+
+def _current_observation(root):
+    latest = root / "latest.json"
+    if not latest.exists():
+        return None, {}, {}
+    pointer = json.loads(latest.read_bytes())
+    if pointer.get("rule") != RULE or not re.fullmatch(r"[0-9a-f]{32}", pointer["run_id"]):
+        raise ValueError("invalid previous observation pointer")
+    directory = root / "runs" / pointer["run_id"]
+    raw = (directory / "manifest.json").read_bytes()
+    if digest(raw) != pointer["manifest_sha256"]:
+        raise ValueError("previous observation manifest integrity failure")
+    manifest = json.loads(raw)
+    if (manifest["schema"], manifest["rule"], manifest["run_id"]) != (1, RULE, pointer["run_id"]):
+        raise ValueError("previous observation identifiers differ")
+    body_path = directory / "events.json.gz"
+    with body_path.open("rb") as stream:
+        body = _read_bounded(stream, 8_000_000)
+    if len(body) != manifest["events_bytes"] or digest(body) != manifest["events_sha256"]:
+        raise ValueError("previous observation payload integrity failure")
+    with gzip.GzipFile(fileobj=io.BytesIO(body)) as stream:
+        raw_result = _read_bounded(stream, 64_000_000)
+    result = json.loads(raw_result)
+    if result["inputs"][-1] != manifest["source"]:
+        raise ValueError("previous observation input differs")
+    return pointer["run_id"], manifest["source"], result
+
+
+def _store_capture(root, result, *, archive):
+    raw = encode(result)
+    if len(raw) > 64_000_000:
+        raise ValueError("observation payload exceeds decoded size limit")
+    body = gzip.compress(raw, compresslevel=6, mtime=0)
+    if len(body) > 8_000_000:
+        raise ValueError("observation payload exceeds compressed size limit")
+    mode = "archive" if archive else "prospective"
+    run = digest(body + encode([RULE, CONFIG, mode]))[:32]
+    manifest = encode(dict(schema=1, rule=RULE, config=CONFIG, run_id=run, observation_mode=mode,
+                           source=result["inputs"][-1], events_sha256=digest(body), events_bytes=len(body)))
+    _write_run(root, run, body, manifest)
+    return run, encode(dict(schema=1, rule=RULE, run_id=run, manifest_sha256=digest(manifest)))
+
+
+def _checkout_head(repo):
+    return subprocess.check_output(["git", "-C", repo, "rev-parse", "--verify", "HEAD^{commit}"], text=True).strip()
+
+
+def _older_capture(meta, previous):
+    if "generated_at" in previous and instant(meta["generated_at"]) < instant(previous["generated_at"]):
+        return True
+    shared = [(meta["as_of"].get(track), before) for track, before in previous.get("as_of", {}).items()]
+    dates = [(current, before) for current, before in shared if current and before]
+    return any(current < before for current, before in dates) and all(current <= before for current, before in dates)
+
+
+def record_observation(repo, root, *, archive=None, gap_reason=None, clock=lambda: datetime.now(timezone.utc)):
+    """Record one checked-out publication or archive a pinned input without promotion."""
+    import fcntl
+
+    if archive is not None and not re.fullmatch(r"[0-9a-f]{40}", archive):
+        raise ValueError("archive requires a pinned commit SHA")
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    with (root / ".prepare.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        current_run, previous, prior = _current_observation(root) if archive is None else (None, {}, {})
+        pending = root / ".pending-gap.json"
+        try:
+            commit = archive or _checkout_head(repo)
+            raw_manifest = _read_core(repo, commit, "manifest.json")
+            manifest = json.loads(raw_manifest)
+            if not manifest["run_id"] or not isinstance(manifest["as_of"], dict):
+                raise ValueError("invalid core publication identifiers")
+            meta = dict(source_commit=commit, source_manifest_hash=digest(raw_manifest), source_run_id=manifest["run_id"],
+                        generated_at=manifest["generated_at"], as_of=manifest["as_of"], available_at=None, observed_at=None)
+            files = _core_files(repo, commit, manifest)
+            if "config_hash" in manifest:
+                meta["source_config_hash"] = manifest["config_hash"]
+            begin = clock()
+            if begin.utcoffset() is None or instant(meta["generated_at"]) > begin:
+                raise ValueError("invalid capture chronology")
+            meta["verified_at"] = begin.isoformat()
+            historical = archive is not None or bool(previous and _older_capture(meta, previous))
+            phase_active = "phase_checkpoint" in prior
+            if not historical and phase_active and previous["source_manifest_hash"] == meta["source_manifest_hash"]:
+                if gap_reason:
+                    _atomic_write(pending, encode(dict(prior_run=current_run, reason=gap_reason)))
+                return current_run
+            gap = gap_reason
+            if not historical and pending.exists():
+                marker = json.loads(pending.read_bytes())
+                if marker.get("prior_run") == current_run:
+                    gap = gap or marker["reason"]
+            if not historical and prior and not phase_active:
+                gap = gap or "전향 관찰 시작 · 구형 판본은 이력으로 보존"
+            if not historical and phase_active and not gap:
+                ancestor = subprocess.run(
+                    ["git", "-C", repo, "merge-base", "--is-ancestor", previous["source_commit"], commit],
+                    capture_output=True,
+                )
+                if ancestor.returncode:
+                    gap = "관찰 기준 커밋 사이의 연속성 미확인"
+            result = evaluate([(meta, files)], phase_prior={} if historical else prior, gap_reason=gap)
+            finished = clock()
+            if finished.utcoffset() is None or finished < begin or (
+                not historical and phase_active and instant(previous["verified_at"]) > finished
+            ):
+                raise ValueError("invalid verification clock")
+            meta["verified_at"] = finished.isoformat()
+        except (KeyError, TypeError, ValueError, OSError, subprocess.CalledProcessError):
+            if archive is None:
+                _atomic_write(pending, encode(dict(prior_run=current_run, reason="앞선 코어 게시 검증 실패")))
+            raise
+        run, pointer = _store_capture(root, result, archive=historical)
+        if not historical:
+            if _checkout_head(repo) != commit:
+                _atomic_write(pending, encode(dict(prior_run=current_run, reason="검증 중 코어 체크아웃 이동")))
+                raise ValueError("core checkout changed during observation verification")
+            _atomic_write(root / "latest.json", pointer)
+        elif archive is None:
+            _atomic_write(pending, encode(dict(prior_run=current_run, reason="현재 체크아웃에서 과거 게시 확인")))
+        return run
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("repo", "receipts", "cutoff", "output"):
+    for name in ("repo", "output"):
         parser.add_argument("--" + name, required=True)
+    parser.add_argument("--archive", metavar="SHA", help="store a pinned historical observation without changing latest")
+    parser.add_argument("--gap-reason", help="start a new observation segment after a known continuity gap")
     args = parser.parse_args()
-    receipts = json.loads(Path(args.receipts).read_bytes())
-    result = evaluate(replay(args.repo, receipts, instant(args.cutoff)))
-    print(publish(result, args.output))
+    print(record_observation(args.repo, args.output, archive=args.archive, gap_reason=args.gap_reason))
 
 
 if __name__ == "__main__":

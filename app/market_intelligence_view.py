@@ -9,7 +9,6 @@ import re
 from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 
-import requests
 import streamlit as st
 
 
@@ -17,53 +16,6 @@ def checked(raw, expected):
     if not raw or hashlib.sha256(raw).hexdigest() != expected:
         raise ValueError("게시 무결성 확인 필요")
     return raw
-
-
-@st.cache_data(ttl=120, max_entries=8, show_spinner=False)
-def core_source(key, run_id, _src):
-    response = requests.get(
-        f"https://api.github.com/repos/{_src['repo']}/commits",
-        params={"sha": _src["branch"], "path": _src["root"] + "/latest/manifest.json", "per_page": 1},
-        headers={"Authorization": "Bearer " + _src["token"]},
-        timeout=(5, 15),
-    )
-    response.raise_for_status()
-    return response.json()[0]["sha"]
-
-
-def core_activity(src):
-    # A restored branch can return to the same SHA and run ID. Read current ref
-    # activity even on a warm run cache so restoration cannot inherit its proof.
-    branch = src["branch"]
-    response = requests.get(
-        f"https://api.github.com/repos/{src['repo']}/activity",
-        params={"ref": branch if branch.startswith("refs/heads/") else "refs/heads/" + branch,
-                "direction": "desc", "per_page": 100},
-        headers={"Authorization": "Bearer " + src["token"]},
-        timeout=(5, 15),
-    )
-    response.raise_for_status()
-    return response.json()
-
-
-def _activity_tip(activities, meta):
-    expected = meta["source_activity_id"]
-    available = datetime.fromisoformat(meta["available_at"])
-    window = [(datetime.fromisoformat(row["timestamp"]), row) for row in activities]
-    window = sorted((step for step in window if step[0] >= available), key=lambda step: step[0])
-    if not window or len({when for when, _ in window}) != len(window):
-        return None
-    when, source = window[0]
-    if when != available or source["id"] != expected or source["after"] != meta["source_commit"]:
-        return None
-    if len({row["id"] for _, row in window}) != len(window):
-        return None
-    tip = source["after"]
-    for _, row in window[1:]:
-        if row["activity_type"] != "push" or row["before"] != tip:
-            return None
-        tip = row["after"]
-    return tip
 
 
 def _validate_observations(result, source):
@@ -75,12 +27,12 @@ def _validate_observations(result, source):
         or not all(isinstance(meta.get(key), str) and meta[key]
                    for key in ("source_commit", "source_run_id", "source_manifest_hash"))
         or "available_at" not in meta
-        or not isinstance(meta["available_at"] or meta.get("observed_at"), str)
+        or not isinstance(meta.get("verified_at") or meta["available_at"] or meta.get("observed_at"), str)
         for meta in inputs
     ):
         raise ValueError("입력 계보 불일치")
     for meta in inputs:
-        timing = meta["available_at"] if meta["available_at"] is not None else meta["observed_at"]
+        timing = meta.get("verified_at") or meta["available_at"] or meta["observed_at"]
         if datetime.fromisoformat(timing).utcoffset() is None:
             raise ValueError("입력 시각의 시간대 누락")
 
@@ -95,6 +47,8 @@ def _validate_observations(result, source):
             raise ValueError("평가 범위 입력 참조 오류")
         if (index, market) in covered_markets:
             raise ValueError("입력별 중복 평가 범위")
+        if "gap_before" in row and not isinstance(row["gap_before"], str):
+            raise ValueError("관찰 공백 사유 형식 오류")
         covered_markets.add((index, market))
         if day is not None:
             date.fromisoformat(day)
@@ -160,7 +114,15 @@ def load_run(key, commit, rule, run, manifest_sha, _read):
     return result
 
 
-def render(result, market, current=True, sectors=None, received_at=None):
+def _observation_time(meta):
+    if meta.get("verified_at"):
+        return f"검증 완료 {meta['verified_at']} · 코어 최초 이용·수신 시각 미확인"
+    if meta.get("available_at"):
+        return f"기록된 코어 이용 가능 {meta['available_at']}"
+    return f"코어 이용 시각 미확인 · 푸시에서 존재 확인 {meta.get('observed_at', '미확인')}"
+
+
+def render(result, market, received_at=None):
     st.markdown("#### 시장 신호 연결")
     st.caption("기존 지표를 연결한 관찰 기록입니다. 매수 적격은 기존 종목 진단에서 확인하세요.")
     if received_at:
@@ -170,10 +132,7 @@ def render(result, market, current=True, sectors=None, received_at=None):
     pending = not latest.get("evaluated")
     if latest and pending:
         source = result["inputs"][latest["input"]]
-        timing = (
-            f"코어 이용 가능 {source['available_at']}" if source["available_at"]
-            else f"푸시에서 존재 확인 {source.get('observed_at', '미확인')}"
-        )
+        timing = _observation_time(source)
         last_evaluated = latest.get("last_evaluated_session")
         previous = f" · 마지막 평가 거래일 {last_evaluated}" if last_evaluated else ""
         reason = latest.get("reason") or latest["quality"]
@@ -184,15 +143,21 @@ def render(result, market, current=True, sectors=None, received_at=None):
         return
     end = max(coverage)
     if latest.get("session_date") and latest["session_date"] < end and not pending:
-        timestamp = result["inputs"][latest["input"]]["available_at"]
-        st.caption(f"최신 수신 코어의 거래일 {latest['session_date']} · 이용 가능 {timestamp}")
+        timing = _observation_time(result["inputs"][latest["input"]])
+        st.caption(f"최신 관찰의 거래일 {latest['session_date']} · {timing}")
     weeks = st.radio("조회 기간", [1, 2, 4], index=2, horizontal=True, format_func=lambda n: f"{n}주")
     start = (date.fromisoformat(end) - timedelta(weeks=weeks)).isoformat()
     days = {day: r for day, r in coverage.items() if start < day <= end}
     st.caption("게시가 확인된 거래일 " + " · ".join(sorted(days)))
     last = coverage[end]
     meta = result["inputs"][last["input"]]
-    st.caption(f"거래일 {end} · 코어 이용 가능 {meta['available_at']} · {last['quality']}")
+    st.caption(f"거래일 {end} · {_observation_time(meta)} · {last['quality']}")
+    gaps = {(row["session_date"], row["gap_before"]) for row in market_coverage
+            if row.get("gap_before") and row["session_date"] in days}
+    for day, reason in sorted(gaps):
+        st.caption(f"{day} 새 관찰 구간 · {reason}")
+    if last.get("period_comparison_pending"):
+        st.caption("A/C 기간 비교 보류 · 같은 관찰 구간의 5세션 전 확정 자료 부족")
     rows = [
         e
         for e in result["events"]
@@ -229,13 +194,13 @@ def render(result, market, current=True, sectors=None, received_at=None):
     state = {True: "조건 충족", False: "조건 해제", None: "조건 평가 보류"}[r["condition"]]
     st.caption(f"{r['state']} · {state}")
     if (withdrawn := evidence.get("withdraws_input")) is not None:
-        st.caption(f"같은 거래일의 앞선 관찰을 철회했습니다. 앞선 코어 이용 가능 {result['inputs'][withdrawn]['available_at']}")
+        st.caption(f"같은 거래일의 앞선 관찰을 철회했습니다. {_observation_time(result['inputs'][withdrawn])}")
     for heading, line in zip(
         ("관측 사실", "함께 볼 근거와 반대 근거", "대표성 한계", "다음 거래일"), r["summary"]
     ):
         st.markdown(f"**{heading}**  \n{line}")
     st.caption(
-        f"당시 코어 이용 가능 {result['inputs'][r['input']]['available_at']} · 판본 {r['revision']} · {r['quality']} · {r['persistence']}"
+        f"{_observation_time(result['inputs'][r['input']])} · 판본 {r['revision']} · {r['quality']} · {r['persistence']}"
     )
     if (verified_at := result["inputs"][r["input"]].get("evidence_at")) is not None:
         st.caption(f"계보 확인 {verified_at}")
@@ -251,33 +216,13 @@ def render(result, market, current=True, sectors=None, received_at=None):
         st.write(
             f"후보 중 거래량 확장 {evidence['volume_expanded']}/{evidence['volume_valid']}종목 · 후보 전체 {evidence['candidate_total']}종목"
         )
-    current = current and not pending and r["input"] == len(result["inputs"]) - 1
-    if current and sectors is not None and r["kind"] in ("A", "B"):
-        selected = sectors[
-            (sectors["market"] == market)
-            & (sectors["level"] == "sector")
-            & (sectors["macro_theme"] == label[0])
-            & (sectors["sector"] == label[1])
-        ]
-        if len(selected) == 1:
-            latest = selected.iloc[0]
-            st.write(
-                f"현재 게시 {r['session_date']} · 중앙 RS {latest['median_rs']}점 · "
-                f"통과 {latest['passed_cnt']}/{latest['univ_total']}종목 · 기존 적격 {latest['actionable_cnt']}종목"
-            )
-    if current and evidence.get("candidates"):
-        return st.selectbox(
-            "현재 게시 종목 상세", [None] + [(m["track"], m["ticker"]) for m in evidence["candidates"]],
-            format_func=lambda candidate: f"{candidate[1]} · {candidate[0]}" if candidate else "선택",
-        )
 
 
-def panel(src, core, market, read, cached_read, core_errors, sectors=None):
+def panel(src, core_run, market, read, cached_read):
     key = json.dumps({k: v for k, v in src.items() if k != "token"}, sort_keys=True)
     memory = ("market-intelligence", key)
     reception = ("market-intelligence-reception", key)
     try:
-        core_run = core.get("run_id")
         pointer = cached_read(key, core_run, "market_intelligence/latest.json", src)
         if not pointer and memory in st.session_state:
             raise ValueError("이전 정상 자료")
@@ -302,33 +247,5 @@ def panel(src, core, market, read, cached_read, core_errors, sectors=None):
         if not result:
             st.warning("관찰 게시 자료를 검증할 수 없습니다.")
             return
-        current = False
-    else:
-        current = _matches_core(key, src, core, core_errors, result["inputs"][-1], cached_read)
-    if not current:
-        st.warning("이전 정상 자료만 표시 중 · 현재 코어와 혼합 비교를 보류합니다.")
-    try:
-        return render(result, market, current, sectors, st.session_state.get(reception, (None, None))[1])
-    except (KeyError, ValueError, TypeError, IndexError):
-        st.warning("관찰 게시 형식 확인 필요")
-
-
-def _matches_core(key, src, core, errors, meta, cached_read):
-    run = core.get("run_id")
-    if errors or not run or run != meta["source_run_id"] or not meta["available_at"]:
-        return False
-    if src["mode"] != "github" or not meta.get("source_activity_id") or not meta.get("source_manifest_commit"):
-        return False
-    try:
-        # Compare the observed activity first, then verify that later ordinary
-        # pushes left the manifest untouched at the independently pinned tip.
-        tip = _activity_tip(core_activity(src), meta)
-        if not tip:
-            return False
-        commit = core_source(key, tip, dict(src, branch=tip))
-        if commit != meta["source_manifest_commit"]:
-            return False
-        raw = cached_read(key, commit, "latest/manifest.json", dict(src, branch=commit))
-        return bool(raw and hashlib.sha256(raw).hexdigest() == meta["source_manifest_hash"] and json.loads(raw) == core)
-    except (OSError, ValueError, TypeError, KeyError, IndexError, RuntimeError, requests.RequestException):
-        return False
+        st.warning("이전 정상 자료만 표시 중입니다.")
+    render(result, market, st.session_state.get(reception, (None, None))[1])

@@ -40,7 +40,7 @@ def test_verified_reader_and_cached_reads():
 
 
 @pytest.mark.parametrize("missing", [True, False])
-def test_absent_and_mixed_sources(missing):
+def test_absent_and_legacy_sources(missing):
     script = """
 import json
 import streamlit as st
@@ -48,8 +48,8 @@ import market_intelligence_view as v
 from unittest.mock import patch
 data=dict(inputs=[dict(source_commit="a"*40,source_run_id="old",available_at="test")],
           events=[],coverage=[dict(market="US",session_date="2026-11-30",quality="정상",input=0,evaluated=2)])
-with patch.object(v,"core_source",return_value="b"*40),patch.object(v,"load_run",return_value=data):
-    v.panel({"mode":"local","dir":"."},{"run_id":"new"},"US",None,lambda *a: POINTER,[])
+with patch.object(v,"load_run",return_value=data):
+    v.panel({"mode":"local","dir":"."},"new","US",None,lambda *a: POINTER)
 """.replace(
         "POINTER",
         "None"
@@ -61,7 +61,7 @@ with patch.object(v,"core_source",return_value="b"*40),patch.object(v,"load_run"
     if missing:
         assert "게시물 없음" in app.caption[0].value
     else:
-        assert "이전 정상" in app.warning[0].value and app.radio[0].value == 4
+        assert not app.warning and app.radio[0].value == 4
 
 
 def test_latest_unaligned_publication_is_shown_beside_the_last_valid_session():
@@ -109,7 +109,7 @@ render(dict(inputs=[dict(available_at='2026-11-27T22:00:00Z'), dict(available_at
 """).run()
     assert not app.exception
     assert "같은 거래일의 앞선 관찰을 철회" in " ".join(c.value for c in app.caption)
-    assert app.selectbox[2].options == ["선택", "AFTER · NASDAQ100"]
+    assert len(app.selectbox) == 2
     app.selectbox[1].select_index(1).run()
     assert not app.exception
     assert any("먼저 확인" in markdown.value for markdown in app.markdown)
@@ -151,11 +151,9 @@ manifest = encode(dict(schema=1, rule='connections-v1', source=source, run_id=ru
                        events_bytes=len(raw), events_sha256=sha(raw)))
 pointer = encode(dict(rule='connections-v1', run_id=run, manifest_sha256=sha(manifest)))
 def cached(key, run, path, src):
-    if path == 'latest/manifest.json': return encode(core)
     return None if stage == 'unavailable' else pointer
-with patch.object(v, 'core_source', return_value=commit):
-    v.panel(dict(mode='github', repo='fixture/' + BAD_PAYLOAD), core, 'US',
-            lambda src, path: manifest if path.endswith('manifest.json') else raw, cached, [])
+v.panel(dict(mode='github', repo='fixture/' + BAD_PAYLOAD), core['run_id'], 'US',
+        lambda src, path: manifest if path.endswith('manifest.json') else raw, cached)
 """.replace("BAD_PAYLOAD", repr(bad_payload))
     app = AppTest.from_string(script).run()
     assert not app.exception
@@ -176,10 +174,10 @@ import app
 import market_intelligence_view as v
 from unittest.mock import patch
 
-def fixture_panel(src, core, market, *args, **kwargs):
+def fixture_panel(src, core_run, market, *args, **kwargs):
     return v.render(dict(inputs=[dict(available_at='2026-11-27T22:00:00Z')], events=[], coverage=[
         dict(market='US', input=0, session_date=None, quality='미확인', evaluated=0, reason='트랙 거래일 불일치'),
-    ]), market, current=False)
+    ]), market)
 
 with patch.object(v, 'panel', side_effect=fixture_panel):
     app.tab_sectors(app.Bundle(man={}, summ={}))
@@ -190,27 +188,21 @@ with patch.object(v, 'panel', side_effect=fixture_panel):
     assert any("섹터 데이터가 없습니다" in i.value for i in app.info)
 
 
-def test_restored_manifest_does_not_reconnect_an_old_activity(monkeypatch):
-    import market_intelligence_view as view
-
-    core = dict(run_id="old")
-    raw = json.dumps(core).encode()
-    a, b, memo = (c * 40 for c in "abc")
-    records = [dict(id=5, before="0" * 40, after=a, activity_type="push", timestamp="2026-11-27T22:00:00Z")]
-    monkeypatch.setattr(view, "core_source", lambda *args: a)
-    monkeypatch.setattr(view, "core_activity", lambda *args: records, raising=False)
-    meta = dict(source_run_id="old", source_commit=a, source_manifest_commit=a, source_activity_id=5,
-                available_at="2026-11-27T22:00:00Z", source_manifest_hash=hashlib.sha256(raw).hexdigest())
-    src = dict(mode="github", branch="main")
-    args = ("fixture", src, core, [], meta, lambda *_: raw)
-    assert view._matches_core(*args)
-    records.insert(0, dict(id=9, before=a, after=memo, activity_type="push", timestamp="2026-11-27T22:01:00Z"))
-    assert view._matches_core(*args)
-    records[:0] = [dict(id=11, before=b, after=a, activity_type="force_push", timestamp="2026-11-27T22:03:00Z"),
-                   dict(id=10, before=memo, after=b, activity_type="push", timestamp="2026-11-27T22:02:00Z")]
-    assert not view._matches_core(*args)
-    restored = dict(meta, source_activity_id=11, available_at=records[0]["timestamp"])
-    assert view._matches_core("fixture", src, core, [], restored, lambda *_: raw)
+def test_phase_record_shows_verification_gap_and_no_current_details():
+    app = AppTest.from_string("""
+from market_intelligence_view import render
+t = dict(available_at=None, observed_at=None, verified_at='2026-11-30T22:30:00Z')
+row = dict(market='US', input=0, session_date='2026-11-30', quality='부분 확인', evaluated=1,
+           gap_before='중간 관찰 미확인')
+event = dict(input=0, market='US', session_date='2026-11-30', kind='B', theme='Theme', label='Sector',
+             transition='신규', revision=1, condition=True, state='진행', persistence='초기', quality='정상',
+             summary=['새 관찰', '', '', ''], evidence=dict(risk_flags=[], candidates=[dict(ticker='SYN', track='SP500')]))
+render(dict(inputs=[t], coverage=[row], events=[event]), 'US')
+""").run()
+    assert not app.exception
+    assert any("코어 최초 이용·수신 시각 미확인" in c.value for c in app.caption)
+    assert any("새 관찰 구간 · 중간 관찰 미확인" in c.value for c in app.caption)
+    assert len(app.selectbox) == 2
 
 
 def test_feature_flag_preserves_sector_output_and_cache_avoids_repeat_reads(monkeypatch):
@@ -235,16 +227,15 @@ def sha(raw):
 sectors, history = fixture(5, 5)
 core = dict(run_id='synthetic-off-on', d_str='2026-09-09')
 commit, run = 'a' * 40, 'b' * 32
-source = dict(source_commit='d' * 40, source_manifest_commit=commit, source_activity_id=8,
-              source_run_id=core['run_id'], source_manifest_hash=sha(encode(core)),
-              available_at='2026-09-09T08:00:00Z')
+source = dict(source_commit='d' * 40, source_run_id=core['run_id'], source_manifest_hash=sha(encode(core)),
+              available_at=None, observed_at=None, verified_at='2026-09-09T08:00:00Z')
 result = dict(inputs=[source], events=[], coverage=[dict(market='KR', session_date='2026-09-09', input=0,
                                                        quality='정상', evaluated=2)])
 body = gzip.compress(encode(result), mtime=0)
 manifest = encode(dict(schema=1, rule='connections-v1', run_id=run, source=source,
                        events_bytes=len(body), events_sha256=sha(body)))
 root = f'market_intelligence/runs/{run}/'
-files = {root+'manifest.json': manifest, root+'events.json.gz': body, 'latest/manifest.json': encode(core),
+files = {root+'manifest.json': manifest, root+'events.json.gz': body,
          'market_intelligence/latest.json': encode(dict(rule='connections-v1', run_id=run, manifest_sha256=sha(manifest)))}
 src = dict(mode='github', repo='synthetic/off-on', root='synthetic', branch='main', token='fixture')
 
@@ -256,16 +247,8 @@ class Response:
 
 reads = []
 def download(url, **kwargs):
-    if url.endswith('/activity'):
-        raw = encode([dict(id=8, after=source['source_commit'], before='0'*40,
-                           activity_type='push', timestamp=source['available_at'])])
-    elif url.endswith('/commits'):
-        raw = encode([dict(sha=commit)])
-    else:
-        path = url.split('/contents/synthetic/', 1)[1]
-        if path == 'latest/manifest.json':
-            assert kwargs['params']['ref'] == commit
-        raw = files[path]
+    assert '/contents/synthetic/market_intelligence/' in url
+    raw = files[url.split('/contents/synthetic/', 1)[1]]
     reads.append(len(raw))
     return Response(raw)
 
@@ -296,9 +279,9 @@ st.text(json.dumps(dict(requests=len(reads), response_body_bytes=sum(reads))))
     assert not any("이전 정상 자료" in warning.value for warning in app.warning)
     assert any("이 판본 화면 로드" in caption.value for caption in app.caption)
     cold = json.loads(app.text[-1].value)
-    assert cold["requests"] == 6 and cold["response_body_bytes"] > 0
+    assert cold["requests"] == 3 and cold["response_body_bytes"] > 0
     assert [json.loads(chart.proto.spec) for chart in app.get("plotly_chart")] == before
     app.run()
     assert not app.exception
     warm = json.loads(app.text[-1].value)
-    assert warm["requests"] == 1 and 0 < warm["response_body_bytes"] < cold["response_body_bytes"]
+    assert warm == {"requests": 0, "response_body_bytes": 0}

@@ -2075,21 +2075,7 @@ def tab_sectors(b: Bundle) -> None:
             )
 
     if intelligence_enabled:
-        candidate = market_intelligence_view.panel(
-            get_source(), b.man, mk, _read_raw, fetch_file, b.core_errors, sectors=None if sec.empty else sec
-        )
-        if candidate and not b.cand.empty:
-            track, symbol = candidate
-            tickers = b.cand["ticker"].astype(str).str.strip().str.upper()
-            tickers = tickers.str.zfill(6) if mk == "KR" else tickers.str.replace(".", "-", regex=False)
-            matches = b.cand[
-                (b.cand["market"] == mk) & (b.cand["sub_market"] == track) & (tickers == symbol)
-            ]
-            if matches.empty:
-                st.caption("현재 게시 후보에 해당 종목이 없습니다.")
-            else:
-                st.caption(f"현재 게시 기준 · {symbol} · {matches.iloc[0]['as_of']}")
-                render_stock_sepa_checklist(matches.iloc[0])
+        market_intelligence_view.panel(get_source(), b.man.get("run_id"), mk, _read_raw, fetch_file)
 
     if sec.empty:
         st.info("섹터 데이터가 없습니다.")

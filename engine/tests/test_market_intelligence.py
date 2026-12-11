@@ -479,9 +479,9 @@ def publication_git(tmp_path):
     latest = tmp_path / mi.CORE_PATH
     latest.mkdir(parents=True)
 
-    def commit(label, day=None):
+    def commit(label, day=None, **values):
         if day:
-            meta, files = publication(day)
+            meta, files = publication(day, **values)
             files["summary.json"]["d_str"] = day
             spec = {}
             for name, data in files.items():
@@ -592,3 +592,160 @@ def test_legacy_timestamp_downgrade_preserves_cutoff_and_later_publication(tmp_p
     retrospective = mi.evaluate(mi.replay(tmp_path, [unproven, last, later_proof], cutoff))
     assert next(e["transition"] for e in events(retrospective, "B") if e["session_date"] == "2026-11-27") == "신규"
     assert mi.publish(retrospective, root)
+
+
+def stored_observation(root, run):
+    path = root / "runs" / run / "events.json.gz"
+    return json.loads(gzip.decompress(path.read_bytes()))
+
+
+def capture(repo, root, day, **kwargs):
+    clock = lambda: mi.instant(day + "T23:00:00Z")
+    return mi.record_observation(repo, root, clock=clock, **kwargs)
+
+
+def test_late_archive_never_changes_saved_decision_or_current_pointer(tmp_path, publication_git):
+    older = publication_git("older", "2026-11-25")
+    publication_git("current", "2026-11-27")
+    root = tmp_path / "observations"
+    first = capture(tmp_path, root, "2026-11-27")
+    pointer = (root / "latest.json").read_bytes()
+    original = stored_observation(root, first)
+    assert original["inputs"][0]["available_at"] is None
+    assert original["inputs"][0]["verified_at"] == "2026-11-27T23:00:00+00:00"
+    assert events(original, "B")[0]["transition"] == "신규"
+
+    historical = capture(tmp_path, root, "2026-11-30", archive=older)
+    archived = stored_observation(root, historical)
+    assert archived["inputs"][0]["source_commit"] == older
+    assert archived["inputs"][0]["verified_at"] == "2026-11-30T23:00:00+00:00"
+    assert (root / "latest.json").read_bytes() == pointer
+    assert stored_observation(root, first) == original
+    assert capture(tmp_path, root, "2026-11-30") == first
+    publication_git("next", "2026-11-30")
+    new = stored_observation(root, capture(tmp_path, root, "2026-11-30"))
+    assert new["events"][:len(original["events"])] == original["events"]
+    assert all(meta["source_commit"] != older for meta in new["inputs"])
+
+
+def test_gap_starts_an_independent_observation_segment(tmp_path, publication_git):
+    root = tmp_path / "observations"
+    publication_git("opening", "2026-11-25")
+    before = capture(tmp_path, root, "2026-11-25")
+    assert capture(tmp_path, root, "2026-11-25", gap_reason="중간 관찰 미확인") == before
+    publication_git("after-gap", "2026-11-30")
+    after = stored_observation(root, capture(tmp_path, root, "2026-11-30"))
+    b = events(after, "B")
+    assert [row["transition"] for row in b] == ["신규", "신규"]
+    assert b[0]["episode_id"] != b[1]["episode_id"] and b[1]["persistence"] == "초기"
+    coverage = next(row for row in reversed(after["coverage"]) if row["market"] == "US")
+    assert coverage["gap_before"] == "중간 관찰 미확인"
+    assert {row[0] for row in coverage["unverified"]} >= {"A", "C"}
+    assert stored_observation(root, before)["events"] == after["events"][:1]
+
+
+def test_capture_concurrent_retry_and_damaged_source_preserve_pointer(tmp_path, publication_git):
+    root = tmp_path / "observations"
+    publication_git("opening", "2026-11-25")
+    first = capture(tmp_path, root, "2026-11-25")
+    pointer = (root / "latest.json").read_bytes()
+    source = tmp_path / mi.CORE_PATH / "sectors.csv"
+    source.write_text("damaged")
+    publication_git("corrupt")
+    with pytest.raises(ValueError, match="source integrity"):
+        capture(tmp_path, root, "2026-11-27")
+    assert (root / "latest.json").read_bytes() == pointer
+
+    publication_git("recovered", "2026-11-27")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        both = [pool.submit(capture, tmp_path, root, "2026-11-27") for _ in range(2)]
+        ids = [result.result() for result in both]
+    assert ids[0] == ids[1] != first
+    result = stored_observation(root, ids[0])
+    assert [row["transition"] for row in events(result, "B")] == ["신규", "신규"]
+    assert json.loads((root / "latest.json").read_bytes())["run_id"] == ids[0]
+    mi._atomic_write(root / "latest.json", pointer)
+    assert stored_observation(root, first)["events"] == result["events"][:1]
+
+
+def test_period_comparison_resumes_only_after_five_sessions_in_new_segment(tmp_path, publication_git):
+    root = tmp_path / "observations"
+    publication_git("before-gap", "2026-11-23", rs=65, passed=1)
+    capture(tmp_path, root, "2026-11-23")
+    days = ("2026-11-27", "2026-11-30", "2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04")
+    for i, day in enumerate(days):
+        publication_git(day, day, rs=70+i, passed=2+i)
+        result = stored_observation(root, capture(tmp_path, root, day))
+        latest = [event for event in result["events"] if event["session_date"] == day]
+        assert next(event for event in latest if event["kind"] == "B")["persistence"] == ("초기" if i == 0 else "지속 관찰")
+        if i < 5:
+            assert all(event["kind"] not in ("A", "C") for event in latest)
+    a = next(event for event in latest if event["kind"] == "A")
+    assert a["evidence"]["comparison"] == days[0]
+    assert a["evidence"]["previous_session"] == days[-2]
+    assert [event["kind"] for event in latest].count("C") == 2
+
+
+def test_saved_same_session_observation_is_followed_by_one_withdrawal(tmp_path, publication_git):
+    root = tmp_path / "observations"
+    day = "2026-11-27"
+    publication_git("first", day)
+    first = capture(tmp_path, root, day)
+    for label in ("correction", "unrelated-correction"):
+        publication_git(label, day, strong=False)
+        result = stored_observation(root, capture(tmp_path, root, day))
+    assert [event["transition"] for event in events(result, "B")] == ["신규", "철회"]
+    assert result["events"][0] == stored_observation(root, first)["events"][0]
+    assert result["coverage"][-1]["carried_withdrawals"] == [["B", "Synthetic", "Widgets", 1]]
+
+
+def test_late_git_object_at_checkout_cannot_replace_current(tmp_path, publication_git):
+    root = tmp_path / "observations"
+    publication_git("first-available", "2026-11-27")
+    saved = capture(tmp_path, root, "2026-11-27")
+    publication_git("late-past", "2026-11-25")
+    past = capture(tmp_path, root, "2026-11-30")
+    raw = (root / "runs" / past / "manifest.json").read_bytes()
+    assert json.loads(raw)["observation_mode"] == "archive"
+    assert json.loads((root / "latest.json").read_bytes())["run_id"] == saved
+    publication_git("confirmed-next", "2026-11-30")
+    current = stored_observation(root, capture(tmp_path, root, "2026-11-30"))
+    assert [event["transition"] for event in events(current, "B")] == ["신규", "신규"]
+    assert current["coverage"][-1]["gap_before"] == "현재 체크아웃에서 과거 게시 확인"
+
+
+def test_capture_write_failure_and_corrupt_prior_do_not_move_pointer(tmp_path, publication_git, monkeypatch):
+    root = tmp_path / "observations"
+    publication_git("prior", "2026-11-25")
+    first = capture(tmp_path, root, "2026-11-25")
+    publication_git("next", "2026-11-27")
+    latest = root / "latest.json"
+    pointer = latest.read_bytes()
+    replace = mi.os.replace
+
+    def fail_pointer(src, dst):
+        if dst == latest:
+            raise OSError("fixture failed before promotion")
+        return replace(src, dst)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mi.os, "replace", fail_pointer)
+        with pytest.raises(OSError, match="failed before promotion"):
+            capture(tmp_path, root, "2026-11-27")
+    assert latest.read_bytes() == pointer
+    payload = root / "runs" / first / "events.json.gz"
+    saved = payload.read_bytes()
+    payload.write_bytes(b"corrupt payload")
+    with pytest.raises(ValueError, match="previous observation payload integrity"):
+        capture(tmp_path, root, "2026-11-27")
+    assert latest.read_bytes() == pointer
+    payload.write_bytes(saved)
+    assert capture(tmp_path, root, "2026-11-27") != first
+
+
+def test_phase_command_does_not_accept_reconstruction_arguments(monkeypatch, capsys):
+    monkeypatch.setattr("sys.argv", ["market_intelligence", "--repo", ".", "--output", ".",
+                                   "--receipts", "receipts.json", "--cutoff", "2026-11-27T22:05Z"])
+    with pytest.raises(SystemExit) as exc:
+        mi.main()
+    assert exc.value.code == 2 and "unrecognized arguments" in capsys.readouterr().err
