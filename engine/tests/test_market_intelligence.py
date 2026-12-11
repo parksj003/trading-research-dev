@@ -699,6 +699,58 @@ def test_saved_same_session_observation_is_followed_by_one_withdrawal(tmp_path, 
     assert result["coverage"][-1]["carried_withdrawals"] == [["B", "Synthetic", "Widgets", 1]]
 
 
+@pytest.mark.parametrize("shallow", [False, True], ids=["known-ancestor", "missing-correction-object"])
+def test_checkout_of_same_session_ancestor_preserves_withdrawal(tmp_path, publication_git, shallow):
+    import subprocess
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", tmp_path, *args], text=True).strip()
+
+    root = tmp_path / "observations"
+    (tmp_path / ".git/info/exclude").write_text("/observations/\n/shallow/\n")
+    latest = root / "latest.json"
+    day = "2026-11-27"
+    opening = publication_git("opening", day)
+    capture(tmp_path, root, day)
+    correction = publication_git("correction", day, strong=False)
+    git("update-ref", "refs/remotes/origin/main", correction)
+    saved = capture(tmp_path, root, day)
+    pointer = latest.read_bytes()
+    corrected = stored_observation(root, saved)
+    first, second = corrected["inputs"]
+    assert first["generated_at"] == second["generated_at"] and first["as_of"] == second["as_of"]
+    assert [row["transition"] for row in events(corrected, "B")] == ["신규", "철회"]
+
+    checkout = tmp_path
+    if shallow:
+        git("branch", "opening-fixture", opening)
+        checkout = tmp_path / "shallow"
+        subprocess.run(["git", "clone", "--quiet", "--depth", "1", "--branch", "opening-fixture",
+                        tmp_path.as_uri(), checkout], check=True)
+        assert subprocess.run(["git", "-C", checkout, "cat-file", "-e", correction], capture_output=True).returncode
+    else:
+        git("checkout", "--quiet", "--detach", opening)
+    archived = capture(checkout, root, day)
+    manifest = json.loads((root / "runs" / archived / "manifest.json").read_bytes())
+    assert git("rev-parse", "refs/remotes/origin/main") == correction
+    assert latest.read_bytes() == pointer, f"ancestor replaced the correction pointer in {manifest['observation_mode']} mode"
+    assert manifest["observation_mode"] == "archive"
+    assert stored_observation(root, saved) == corrected
+
+    git("checkout", "--quiet", "--detach", correction)
+    assert capture(tmp_path, root, day) == saved
+    follow_up = publication_git("confirmed-follow-up", "2026-11-30")
+    if shallow:
+        subprocess.run(["git", "-C", checkout, "fetch", "--quiet", "--depth", "1", "origin", follow_up], check=True)
+        subprocess.run(["git", "-C", checkout, "checkout", "--quiet", "--detach", follow_up], check=True)
+    following = capture(checkout, root, "2026-11-30")
+    resumed = stored_observation(root, following)
+    assert json.loads(latest.read_bytes())["run_id"] == following
+    assert resumed["events"][:len(corrected["events"])] == corrected["events"]
+    before_gap, _, after_gap = events(resumed, "B")
+    assert after_gap["transition"] == "신규" and after_gap["episode_id"] != before_gap["episode_id"]
+
+
 def test_late_git_object_at_checkout_cannot_replace_current(tmp_path, publication_git):
     root = tmp_path / "observations"
     publication_git("first-available", "2026-11-27")

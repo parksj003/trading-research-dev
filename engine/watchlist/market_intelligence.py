@@ -1062,6 +1062,13 @@ def _checkout_head(repo):
     return subprocess.check_output(["git", "-C", repo, "rev-parse", "--verify", "HEAD^{commit}"], text=True).strip()
 
 
+def _is_ancestor(repo, ancestor, descendant):
+    result = subprocess.run(
+        ["git", "-C", repo, "merge-base", "--is-ancestor", ancestor, descendant], capture_output=True,
+    )
+    return result.returncode == 0
+
+
 def _older_capture(meta, previous):
     if "generated_at" in previous and instant(meta["generated_at"]) < instant(previous["generated_at"]):
         return True
@@ -1099,6 +1106,17 @@ def record_observation(repo, root, *, archive=None, gap_reason=None, clock=lambd
             meta["verified_at"] = begin.isoformat()
             historical = archive is not None or bool(previous and _older_capture(meta, previous))
             phase_active = "phase_checkpoint" in prior
+            continues = False
+            if not historical and previous:
+                last_commit = previous["source_commit"]
+                continues = commit == last_commit or _is_ancestor(repo, last_commit, commit)
+                if not continues:
+                    # At the same endpoint, an unproven checkout cannot supersede a saved correction.
+                    same_endpoint = (
+                        meta["as_of"] == previous.get("as_of") and "generated_at" in previous
+                        and instant(meta["generated_at"]) == instant(previous["generated_at"])
+                    )
+                    historical = _is_ancestor(repo, commit, last_commit) or same_endpoint
             if not historical and phase_active and previous["source_manifest_hash"] == meta["source_manifest_hash"]:
                 if gap_reason:
                     _atomic_write(pending, encode(dict(prior_run=current_run, reason=gap_reason)))
@@ -1110,13 +1128,8 @@ def record_observation(repo, root, *, archive=None, gap_reason=None, clock=lambd
                     gap = gap or marker["reason"]
             if not historical and prior and not phase_active:
                 gap = gap or "전향 관찰 시작 · 구형 판본은 이력으로 보존"
-            if not historical and phase_active and not gap:
-                ancestor = subprocess.run(
-                    ["git", "-C", repo, "merge-base", "--is-ancestor", previous["source_commit"], commit],
-                    capture_output=True,
-                )
-                if ancestor.returncode:
-                    gap = "관찰 기준 커밋 사이의 연속성 미확인"
+            if not historical and phase_active and not gap and not continues:
+                gap = "관찰 기준 커밋 사이의 연속성 미확인"
             result = evaluate([(meta, files)], phase_prior={} if historical else prior, gap_reason=gap)
             finished = clock()
             if finished.utcoffset() is None or finished < begin or (
