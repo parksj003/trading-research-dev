@@ -35,6 +35,7 @@ import requests
 import streamlit as st
 import portfolio_view
 from base_count_view import load_base_counts, attach_base_counts, observation_filters, render_base_panel, add_base_overlay
+import market_intelligence_view
 from sector_review_view import load_sector_review, render_sector_review
 import sp400_view
 from manual_watchlist_view import PAGE_LABEL as MANUAL_PAGE, render_manual_watchlist
@@ -2055,19 +2056,30 @@ def tab_sectors(b: Bundle) -> None:
     render_sector_review(b.sector_review,b.sector_review_source)
     st.caption("※ Leading은 상대강도 분류이지 매수 적격이 아닙니다. 표본 수·Breadth·기술적 적격을 함께 확인하세요.")
     sec = b.sectors
-    if sec.empty:
+    intelligence_enabled = _secret("MARKET_INTELLIGENCE_ENABLED", "false").lower() == "true"
+    if sec.empty and not intelligence_enabled:
         st.info("섹터 데이터가 없습니다.")
         return
 
+    markets = [] if sec.empty else sorted(sec["market"].dropna().unique())
+    if intelligence_enabled:
+        markets.extend(market for market in ("KR", "US") if market not in markets)
     with st.container(border=True):
         c1, c2 = st.columns(2)
-        mk = c1.radio("시장 선택", sorted(sec["market"].dropna().unique()), horizontal=True, key="sec_mk")
-        lvl = c2.radio(
-            "분류 단계", ["sector", "macro"], horizontal=True,
-            format_func=lambda x: "🔬 세부 섹터 (밸류체인)" if x == "sector" else "🌐 매크로 대테마",
-            key="sec_lvl",
-        )
+        mk = c1.radio("시장 선택", markets, horizontal=True, key="sec_mk")
+        if not sec.empty:
+            lvl = c2.radio(
+                "분류 단계", ["sector", "macro"], horizontal=True,
+                format_func=lambda x: "🔬 세부 섹터 (밸류체인)" if x == "sector" else "🌐 매크로 대테마",
+                key="sec_lvl",
+            )
 
+    if intelligence_enabled:
+        market_intelligence_view.panel(get_source(), b.man.get("run_id"), mk, _read_raw, fetch_file)
+
+    if sec.empty:
+        st.info("섹터 데이터가 없습니다.")
+        return
     d = num(
         sec[(sec["market"] == mk) & (sec["level"] == lvl)],
         "sector_power", "median_rs", "rs_delta_4w", "passed_cnt", "univ_total", "pass_rate_pct", "pct_above_50dma", "sub_sector_cnt", "actionable_cnt",
