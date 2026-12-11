@@ -699,6 +699,48 @@ def test_saved_same_session_observation_is_followed_by_one_withdrawal(tmp_path, 
     assert result["coverage"][-1]["carried_withdrawals"] == [["B", "Synthetic", "Widgets", 1]]
 
 
+@pytest.mark.parametrize("lineage", ["full", "shallow-direct", "shallow-unproven"])
+def test_same_session_correction_requires_forward_lineage(tmp_path, publication_git, lineage):
+    import subprocess
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", tmp_path, *args], text=True).strip()
+
+    root = tmp_path / "observations"
+    (tmp_path / ".git/info/exclude").write_text("/observations/\n")
+    latest = root / "latest.json"
+    day = "2026-11-27"
+    opening = publication_git("opening", day)
+    first = capture(tmp_path, root, day)
+    pointer = latest.read_bytes()
+    if lineage == "shallow-unproven":
+        publication_git("intervening commit")
+    correction = publication_git("correction", day, strong=False)
+    checkout = tmp_path
+    if lineage != "full":
+        checkout = tmp_path / "shallow"
+        subprocess.run(["git", "clone", "--quiet", "--depth", "1", tmp_path.as_uri(), checkout], check=True)
+        assert subprocess.run(["git", "-C", checkout, "cat-file", "-e", opening], capture_output=True).returncode
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        attempts = [pool.submit(capture, checkout, root, day) for _ in range(2)]
+        corrected, retry = [attempt.result() for attempt in attempts]
+    result = stored_observation(root, corrected)
+    observed = stored_observation(root, first)
+    before, after = observed["inputs"][0], result["inputs"][-1]
+    assert before["generated_at"] == after["generated_at"] and before["as_of"] == after["as_of"]
+    assert after["source_commit"] == correction
+    if lineage == "shallow-unproven":
+        manifest = json.loads((root / "runs" / corrected / "manifest.json").read_bytes())
+        assert manifest["observation_mode"] == "archive"
+        assert latest.read_bytes() == pointer
+    else:
+        assert json.loads(latest.read_bytes())["run_id"] == corrected != first
+        assert corrected == retry == capture(checkout, root, day)
+        assert [event["transition"] for event in events(result, "B")] == ["신규", "철회"]
+        assert result["events"][:len(observed["events"])] == observed["events"]
+
+
 @pytest.mark.parametrize("shallow", [False, True], ids=["known-ancestor", "missing-correction-object"])
 def test_checkout_of_same_session_ancestor_preserves_withdrawal(tmp_path, publication_git, shallow):
     import subprocess

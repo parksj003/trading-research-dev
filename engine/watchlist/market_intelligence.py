@@ -1069,6 +1069,13 @@ def _is_ancestor(repo, ancestor, descendant):
     return result.returncode == 0
 
 
+def _has_direct_parent(repo, commit, parent):
+    # A shallow boundary hides parents from traversal, but the commit object still records them.
+    raw = subprocess.check_output(["git", "--no-replace-objects", "-C", repo, "cat-file", "commit", commit])
+    headers, _, _ = raw.partition(b"\n\n")
+    return f"parent {parent}".encode("ascii") in headers.split(b"\n")
+
+
 def _older_capture(meta, previous):
     if "generated_at" in previous and instant(meta["generated_at"]) < instant(previous["generated_at"]):
         return True
@@ -1109,7 +1116,10 @@ def record_observation(repo, root, *, archive=None, gap_reason=None, clock=lambd
             continues = False
             if not historical and previous:
                 last_commit = previous["source_commit"]
-                continues = commit == last_commit or _is_ancestor(repo, last_commit, commit)
+                continues = (
+                    commit == last_commit or _is_ancestor(repo, last_commit, commit)
+                    or _has_direct_parent(repo, commit, last_commit)
+                )
                 if not continues:
                     # At the same endpoint, an unproven checkout cannot supersede a saved correction.
                     same_endpoint = (
