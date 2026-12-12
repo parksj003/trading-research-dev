@@ -71,15 +71,29 @@ def source_time(event):
 
 def select_edition(events, cutoff):
     known = {}
+    activity_ids = defaultdict(list)
     for event in events:
         available, evidence = source_time(event)
         if available >= cutoff or evidence >= cutoff:
             continue
-        key = (event["kind"], event["commit"], available.isoformat())
+        receipt = event.get("receipt")
+        if event["kind"] == "publish" and receipt:
+            # Availability is an attested field of the activity, not its identity.
+            key = ("publish", receipt["ref"], stamp(receipt["timestamp"]).isoformat(), event["commit"])
+            if receipt.get("id") is not None:
+                activity_ids[str(receipt["id"])].append((key, event))
+        else:
+            key = (event["kind"], event["commit"], available.isoformat())
         known.setdefault(key, []).append(event)
+    for activity_id in sorted(activity_ids):
+        records = activity_ids[activity_id]
+        if len({key for key, _ in records}) > 1:
+            return None, sorted((event for _, event in records), key=core.encode), "CONFLICTING_EDITION_EVIDENCE"
     ordered = []
     for key in sorted(known):
         versions = sorted(known[key], key=core.encode)
+        if len({stamp(v["available_at"]) for v in versions}) > 1:
+            return None, versions, "CONFLICTING_EDITION_EVIDENCE"
         merged = dict(versions[0])
         receipt = {}
         for version in versions:
@@ -286,11 +300,15 @@ def tracked_prices(load_prices, market, ticker):
         return pd.DataFrame()
 
 
+def continuous_price_basis(row, basis):
+    observed = row.get("_base_price_basis")
+    return isinstance(observed, str) and observed == basis and core.number(row.get("Stock Splits", 0)) == 0
+
+
 def open_valid(row, basis):
     value = core.number(row.get("Open"))
     return (value is not None and value > 0 and truth(row.get("_raw_open_valid"))
-            and truth(row.get("_session_confirmed")) and row.get("_base_price_basis") == basis
-            and core.number(row.get("Stock Splits", 0)) == 0)
+            and truth(row.get("_session_confirmed")) and continuous_price_basis(row, basis))
 
 
 def track_bars(frame, plan, last_day):
@@ -344,6 +362,8 @@ def simulate_order(plan, candidate, frame, end, last_day):
         if halt and not confirmed_halt:
             return {"status": "withheld", "reason": "HALT_EVIDENCE_UNVERIFIED"}
         if confirmed_halt:
+            if not continuous_price_basis(row, basis):
+                return {"status": "withheld", "reason": "HALT_PRICE_BASIS_UNVERIFIED"}
             if day == start:
                 return known("unfilled", day, reason="ENTRY_HALT")
             exit_due |= day >= end
@@ -427,7 +447,7 @@ def evaluate(plan, load_prices, evaluated_at, price_seals=None):
     for ticker, seals in (price_seals or {}).items():
         paths[ticker] = tracked_prices(load_prices, market, ticker)
         for day, expected in seals.items():
-            prefix = paths[ticker].loc[plan["session"]:day]
+            prefix = track_bars(paths[ticker], plan, day)
             if prefix.empty or price_prefix_hash(prefix) != expected:
                 changed.add(ticker)
     for row in rows:

@@ -17,6 +17,7 @@ from .exit_policy_experiments import stamp
 ROOT = Path("portfolio_cohorts/v1")
 MAX_SUMMARY_BYTES = 4_000_000
 COMPLETE = {"complete", "unfilled", "no_candidate"}
+RECOVERY_SUMMARY = "recovery-summary.json"
 
 
 def approved_snapshot(repo, event, market):
@@ -26,6 +27,8 @@ def approved_snapshot(repo, event, market):
     except (KeyError, ValueError, subprocess.CalledProcessError):
         return None
     if not meta["available_at"] or not meta.get("source_config_hash"):
+        return None
+    if event.get("manifest_hash") not in (None, meta["source_manifest_hash"]):
         return None
     parent = receipt.get("before")
     if receipt["activity_type"] == "push" and parent != "0" * 40 and not core._is_ancestor(repo, parent, event["commit"]):
@@ -66,8 +69,14 @@ def receipt_events(evidence):
             if published > available or published > receipt_known:
                 raise ValueError("PUBLICATION_CHRONOLOGY")
             at = max(receipt_known, stamp(event.get("evidence_at", event["available_at"])))
-            events.append(dict(kind=kind, commit=commit, receipt=receipt, available_at=available.isoformat(),
-                               evidence_at=at.isoformat()))
+            event_hash = event.get("manifest_hash")
+            normalized = dict(kind=kind, commit=commit, receipt=dict(receipt, timestamp=published.isoformat()),
+                              available_at=available.isoformat(), evidence_at=at.isoformat())
+            if event_hash is not None:
+                if not isinstance(event_hash, str) or not re.fullmatch("[0-9a-f]{64}", event_hash):
+                    raise ValueError("INVALID_MANIFEST_HASH")
+                normalized["manifest_hash"] = event_hash
+            events.append(normalized)
         elif kind == "withdraw":
             commit = event["source_commit"]
             if not re.fullmatch("[0-9a-f]{40}", commit):
@@ -107,21 +116,35 @@ def summary_bytes(body):
     return data
 
 
-def load_summary(root, contract_hash):
-    path = root / "summary.json"
-    if not path.is_file():
-        if ((root / "previous-summary.json").exists()
-                or any((root / "inputs").rglob("*.json"))
-                or any((root / "evaluations").glob("*.json"))):
-            raise ValueError("RESEARCH_SUMMARY_RECOVERY_REQUIRED")
-        return {"version": "v1", "model": "conditional_open", "contract_hash": contract_hash, "cohorts": {}}
-    raw = path.read_bytes()
+def checked_summary(raw, contract_hash):
     if len(raw) > MAX_SUMMARY_BYTES:
         raise ValueError("RESEARCH_SUMMARY_LIMIT")
     envelope = json.loads(raw)
     body = envelope["body"]
     if body.get("contract_hash") != contract_hash or cohort.identity(body) != envelope["sha256"]:
         raise ValueError("RESEARCH_SUMMARY_INTEGRITY")
+    return body
+
+
+def load_summary(root, contract_hash):
+    path = root / "summary.json"
+    recovery = root / RECOVERY_SUMMARY
+    if not path.is_file():
+        if (recovery.exists() or (root / "previous-summary.json").exists()
+                or any((root / "inputs").rglob("*.json"))
+                or any((root / "evaluations").glob("*.json"))):
+            raise ValueError("RESEARCH_SUMMARY_RECOVERY_REQUIRED")
+        return {"version": "v1", "model": "conditional_open", "contract_hash": contract_hash, "cohorts": {}}
+    if not recovery.is_file():
+        raise ValueError("RESEARCH_SUMMARY_RECOVERY_REQUIRED")
+    raw = path.read_bytes()
+    body = checked_summary(raw, contract_hash)
+    latest = recovery.read_bytes()
+    if raw != latest:
+        # Reconcile a stale restore or an interrupted final replace from the
+        # durable summary, which was written after the immutable evaluation.
+        body = checked_summary(latest, contract_hash)
+        core._atomic_write(path, latest)
     return body
 
 
@@ -133,6 +156,7 @@ def promote(root, summary):
         if old == data:
             return
         core._atomic_write(root / "previous-summary.json", old)
+    core._atomic_write(root / RECOVERY_SUMMARY, data)
     core._atomic_write(path, data)
 
 

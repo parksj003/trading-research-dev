@@ -35,6 +35,7 @@ files and exit research registries are outside this path.
   halt is a nonfill. A halt requires independent, reviewed source evidence in
   `_halt_evidence` and `_halt_verified=True`, in addition to `IsHalt`.
   These optional private cache attestations are consumed only when present.
+  A halt still requires the expected price basis and no split on that bar.
   Existing inferred `IsHalt` flags, zero volume or missing prices alone cannot
   certify a halt. Without that evidence the path is withheld, including during
   holding. The research never manufactures or collects halt attestations. Otherwise require verified open and basis before applying
@@ -79,7 +80,8 @@ the decision window), `screen` (the attested effective source sizing and risk
 configuration), `screen_source_commit` (the edition it applies to), and `events`. Publish events contain `kind: publish`, an
 existing market-intelligence `receipt` (after/before commit, ref, activity
 type, timestamp, and evidence_at when applicable), and an attested
-`available_at` for the complete edition. Withdrawal events contain
+`available_at` for the complete edition. An optional event-level
+`manifest_hash` must match the pinned manifest's SHA-256. Withdrawal events contain
 `kind: withdraw`, `available_at`, `evidence_at` and `source_commit` of the
 withdrawn edition. Scope the events to the named market and core session.
 The nightly/core files are read by their pinned commit and verified against
@@ -94,9 +96,14 @@ immutable inputs by market and session, content-addressed evaluation
 revisions for changed results, any late evidence receipts, and a checksummed
 atomic summary. A late receipt records lineage without rewriting the decision. Repeated
 identical results do not create new revisions. Old cutoffs cannot overwrite
-newer evaluations. The previous valid summary is preserved for recovery.
-Restore a verified prior summary while the feature is OFF if pointer recovery
-is required. Keep this directory outside public Git history. The existing
+newer evaluations. The writer saves `recovery-summary.json` after the
+immutable evaluation and before replacing `summary.json`. A later write
+reconciles a valid stale summary with this latest recovery copy. If
+`summary.json` is missing, restore it from the verified latest
+`recovery-summary.json` while the feature is OFF. Keep the recovery copy
+current and do not roll it back with `previous-summary.json`. If the latest
+recovery copy is unavailable, keep the study on hold and preserve its files
+for review. Keep this directory outside public Git history. The existing
 validation page reads only the summary and only after explicit selection
 when enabled. OFF performs no research I/O.
 
@@ -113,11 +120,12 @@ prefix withholds all plans using that ticker, including newly maturing and
 pending horizons. The original checkpoints survive withheld evaluations.
 Normal extensions are hashed only through the previously sealed dates.
 
-Duplicate evidence is merged within the decision cutoff without depending
-on input order. Conflicting receipt fields or manifest hashes withhold the
-edition. A missing summary with existing inputs or evaluations requires
-explicit recovery. This also conservatively stops a retry after an interrupted
-first capture. Preserve the files and restore a verified summary before retrying.
+Duplicate evidence is merged within the decision cutoff by the original
+publication activity, independently of input order. Conflicting availability,
+receipt fields or manifest hashes withhold the edition. A missing summary
+with existing inputs or evaluations requires recovery from the latest copy.
+An interrupted first capture that did not produce a recovery copy also
+requires review before retrying.
 
 The calculation contract hashes changed with these fixes. Existing sealed
 directories from an earlier calculation contract remain protected by the

@@ -117,3 +117,153 @@ def test_independent_halt_evidence_and_return_after_halt(offset):
 def test_legacy_seals_are_not_silently_discarded():
     with pytest.raises(ValueError, match="PRICE_SEAL_REVIEW_REQUIRED"):
         store.price_seals({"seals": {"sequential/5": "legacy"}})
+
+
+def test_summary_restore_preserves_completed_price_seals(tmp_path):
+    repo = tmp_path / "git"
+    evidence = pinned_repo(repo)
+    root = tmp_path / "study"
+    store.capture(root, repo, evidence, READY)
+    plan = freeze()
+    prices = bars(plan)
+    prices.loc[pd.Timestamp("2026-11-01")] = prices.iloc[0]
+    first = (root / "summary.json").read_bytes()
+    five = cohort.core.offset("US", plan["entry_session"], 4)
+    at = session_time("US", five, "close")
+    initial = store.evaluate(root, "US", DAY, lambda *_: prices, at)
+    assert all(row["status"] == "complete" for row in initial if row["horizon"] == 5)
+    latest = (root / "summary.json").read_bytes()
+    evaluations = {p: p.read_bytes() for p in (root / "evaluations").glob("*.json")}
+
+    (root / "summary.json").unlink()
+    with pytest.raises(ValueError, match="RECOVERY_REQUIRED"):
+        store.evaluate(root, "US", DAY, lambda *_: prices, LATE)
+    assert (root / "previous-summary.json").read_bytes() == first
+    (root / "summary.json").write_bytes(first)
+
+    corrected = prices.copy()
+    corrected.loc[plan["entry_session"], "Open"] = 103
+    invalidated = store.evaluate(root, "US", DAY, lambda *_: corrected, LATE)
+    assert all(r["reasons"] == ["VALIDATED_PRICE_PATH_CHANGED"] and r["return_pct"] is None
+               for r in invalidated)
+    assert (root / "previous-summary.json").read_bytes() == latest
+    assert all(path.read_bytes() == raw for path, raw in evaluations.items())
+    assert store.evaluate(root, "US", DAY, lambda *_: corrected, LATE) == invalidated
+
+
+@pytest.mark.parametrize("identified", [False, True])
+def test_duplicate_activity_cannot_revive_withdrawal(tmp_path, identified):
+    repo = tmp_path / "git"
+    evidence = pinned_repo(repo)
+    publish = evidence["events"][0]
+    if identified:
+        publish["receipt"]["id"] = 42
+    at = pd.Timestamp(publish["available_at"])
+    withdrawal = dict(kind="withdraw", source_commit=publish["receipt"]["after"],
+                      available_at=(at + pd.Timedelta(minutes=1)).isoformat(),
+                      evidence_at=(at + pd.Timedelta(minutes=1)).isoformat())
+    duplicate = dict(publish, available_at=(at + pd.Timedelta(minutes=2)).isoformat())
+    hashes = set()
+    for i, events in enumerate(itertools.permutations([publish, withdrawal, duplicate])):
+        root = tmp_path / f"permutation-{i}"
+        assert store.capture(root, repo, dict(evidence, events=list(events)), READY) == "withheld"
+        captured = json.loads((root / "inputs/US" / f"{DAY}.json").read_bytes())
+        assert captured["plan"]["reason"] == "CONFLICTING_EDITION_EVIDENCE"
+        hashes.add(captured["sha256"])
+    assert len(hashes) == 1
+    late_duplicate = dict(duplicate, evidence_at=READY)
+    late_root = tmp_path / "late-duplicate"
+    assert store.capture(late_root, repo,
+                         dict(evidence, events=[late_duplicate, withdrawal, publish]), READY) == "withheld"
+    captured = json.loads((late_root / "inputs/US" / f"{DAY}.json").read_bytes())
+    assert captured["plan"]["reason"] == "EDITION_WITHDRAWN"
+
+
+def test_distinct_publication_can_follow_withdrawal(tmp_path):
+    repo = tmp_path / "git"
+    evidence = pinned_repo(repo)
+    publish = evidence["events"][0]
+    publish["receipt"]["id"] = 42
+    at = pd.Timestamp(publish["available_at"])
+    withdrawn_at = (at + pd.Timedelta(minutes=1)).isoformat()
+    republished_at = (at + pd.Timedelta(minutes=2)).isoformat()
+    withdrawal = dict(kind="withdraw", source_commit=publish["receipt"]["after"],
+                      available_at=withdrawn_at, evidence_at=withdrawn_at)
+    changed_receipt = dict(publish["receipt"], timestamp=republished_at)
+    republish = dict(publish, available_at=republished_at, receipt=changed_receipt)
+    assert store.capture(tmp_path / "same-id", repo,
+                         dict(evidence, events=[republish, withdrawal, publish]), READY) == "withheld"
+    distinct = dict(republish, receipt=dict(changed_receipt, id=43))
+    assert store.capture(tmp_path / "distinct-id", repo,
+                         dict(evidence, events=[distinct, withdrawal, publish]), READY) == "ready"
+
+
+@pytest.mark.parametrize("offset", [0, 2, 4])
+def test_halt_cannot_bypass_split_check(offset):
+    plan = freeze([candidate(0)])
+    prices = bars(plan).assign(_halt_verified=False, _halt_evidence="", **{"Stock Splits": 0.0})
+    day = cohort.core.offset("US", plan["entry_session"], offset)
+    prices.loc[day, ["IsHalt", "_halt_verified", "_halt_evidence", "Stock Splits"]] = [
+        True, True, "synthetic exchange suspension", 2.0,
+    ]
+    if offset:
+        prices.loc[cohort.core.offset("US", day, 1):, ["Open", "High", "Low", "Close"]] = [50, 55, 49, 52]
+    rows = cohort.evaluate(plan, lambda *_: prices, LATE)
+    assert all(row["status"] == "withheld" and row["return_pct"] is None for row in rows)
+    assert all(row["reasons"] == ["HALT_PRICE_BASIS_UNVERIFIED"] for row in rows)
+
+
+def test_halt_requires_known_basis_after_five_day_completion(tmp_path):
+    repo = tmp_path / "git"
+    evidence = pinned_repo(repo)
+    root = tmp_path / "study"
+    store.capture(root, repo, evidence, READY)
+    plan = freeze()
+    prices = bars(plan).assign(_halt_verified=False, _halt_evidence="")
+    five = cohort.core.offset("US", plan["entry_session"], 4)
+    store.evaluate(root, "US", DAY, lambda *_: prices, session_time("US", five, "close"))
+    (root / "summary.json").write_bytes((root / "previous-summary.json").read_bytes())
+    next_day = cohort.core.offset("US", five, 1)
+    prices.loc[next_day, ["IsHalt", "_halt_verified", "_halt_evidence", "_base_price_basis"]] = [
+        True, True, "synthetic exchange suspension", pd.NA,
+    ]
+    rows = store.evaluate(root, "US", DAY, lambda *_: prices, LATE)
+    assert all(row["status"] == "complete" for row in rows if row["horizon"] == 5)
+    assert all(row["reasons"] == ["HALT_PRICE_BASIS_UNVERIFIED"] and row["return_pct"] is None
+               for row in rows if row["horizon"] > 5)
+
+
+def test_price_seal_uses_same_sessions_at_creation_and_recheck(tmp_path):
+    repo = tmp_path / "git"
+    evidence = pinned_repo(repo)
+    root = tmp_path / "study"
+    store.capture(root, repo, evidence, READY)
+    plan = freeze()
+    prices = bars(plan)
+    prices.loc[pd.Timestamp("2026-11-01")] = prices.iloc[0]  # Non-session legacy row.
+    five = cohort.core.offset("US", plan["entry_session"], 4)
+    at = session_time("US", five, "close")
+    initial = store.evaluate(root, "US", DAY, lambda *_: prices, at)
+    assert store.evaluate(root, "US", DAY, lambda *_: prices, at) == initial
+    extended = store.evaluate(root, "US", DAY, lambda *_: prices, LATE)
+    assert all(row["status"] == "complete" for row in extended)
+    prices.loc[plan["entry_session"], "Open"] = 103
+    changed = store.evaluate(root, "US", DAY, lambda *_: prices, "2026-12-09T23:00Z")
+    assert all(row["reasons"] == ["VALIDATED_PRICE_PATH_CHANGED"] for row in changed)
+
+
+def test_manifest_receipt_conflicts_and_mismatch_are_withheld(tmp_path):
+    repo = tmp_path / "git"
+    evidence = pinned_repo(repo)
+    publish = evidence["events"][0]
+    manifest = store.core._read_core(repo, publish["receipt"]["after"], "manifest.json")
+    matching = dict(publish, manifest_hash=store.core.digest(manifest))
+    mismatched = dict(publish, manifest_hash="0" * 64)
+
+    assert store.capture(tmp_path / "single-matching", repo, dict(evidence, events=[matching]), READY) == "ready"
+    assert store.capture(tmp_path / "single-mismatch", repo, dict(evidence, events=[mismatched]), READY) == "withheld"
+    for i, events in enumerate(itertools.permutations([matching, mismatched])):
+        root = tmp_path / f"manifest-{i}"
+        assert store.capture(root, repo, dict(evidence, events=list(events)), READY) == "withheld"
+        captured = json.loads((root / "inputs/US" / f"{DAY}.json").read_bytes())
+        assert captured["plan"]["reason"] == "CONFLICTING_EDITION_EVIDENCE"
