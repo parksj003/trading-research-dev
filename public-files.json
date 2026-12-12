@@ -197,6 +197,13 @@
     "engine/watchlist/sp400_status.py": "6d364c8e8f00463f9a9814f2ae81cb10d4ec2d4f958edced89de864fb4fda396",
     "engine/watchlist/trend_tracking.py": "8c57492dda55083e9e7ded5848e9cd7cee52522c05c01152da95c33e7e0c026e",
     "engine/watchlist/trend_watchlist.py": "232e6035f026b0d1ac1a77bd9c7038487288abad1a93433c9c0cf7ced02de864",
-    "requirements-dev.txt": "5c111338ef2426a1ada1d3bdd7634bebf7ae02a2dd85ea775efd93aced78d3ca"
+    "requirements-dev.txt": "5c111338ef2426a1ada1d3bdd7634bebf7ae02a2dd85ea775efd93aced78d3ca",
+    "app/portfolio_cohorts_view.py": "0752c42b4ad23ff82ae881107a0bba7a61fe1e12069ea33394c90790395eeb94",
+    "app/tests/test_portfolio_cohorts_view.py": "cfc858a31f24e04bc98abd06863fce0d88bbe31a57b540b5993d7da925f524ea",
+    "engine/tests/test_portfolio_cohorts.py": "8bf87ca344ae57e47c9347570d76f459c21ef18b89187c95a500f9375e88229b",
+    "engine/watchlist/PORTFOLIO_COHORTS.md": "3e86ceaff4e66c5114d0614070a32aab3d02aadc66500fda591740e5214660ff",
+    "engine/watchlist/portfolio_cohort_store.py": "db14c211e3863e40f098bd89de9d2f50aaaee0d73c9278a27d6424a7bc132794",
+    "engine/watchlist/portfolio_cohorts.py": "2c24dedf81dc799ca6beeb38e9eb42358d4404d73531041277ac87cdb2e639df",
+    "engine/tests/test_portfolio_cohort_fixes.py": "25f48d7abf839c8216878e4551611f5149d6e583d182e31bce31d4ac9946eb45"
   }
 }
