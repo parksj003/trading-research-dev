@@ -138,14 +138,19 @@ def load_summary(root, contract_hash):
     if not recovery.is_file():
         raise ValueError("RESEARCH_SUMMARY_RECOVERY_REQUIRED")
     raw = path.read_bytes()
-    body = checked_summary(raw, contract_hash)
-    latest = recovery.read_bytes()
-    if raw != latest:
-        # Reconcile a stale restore or an interrupted final replace from the
-        # durable summary, which was written after the immutable evaluation.
-        body = checked_summary(latest, contract_hash)
-        core._atomic_write(path, latest)
-    return body
+    primary = checked_summary(raw, contract_hash)
+    recovery_raw = recovery.read_bytes()
+    if raw == recovery_raw:
+        return primary
+
+    backup = checked_summary(recovery_raw, contract_hash)
+    if advances_summary(root, primary, backup):
+        core._atomic_write(path, recovery_raw)
+        return backup
+    if advances_summary(root, backup, primary):
+        core._atomic_write(recovery, raw)
+        return primary
+    raise ValueError("RESEARCH_SUMMARY_RECOVERY_REQUIRED")
 
 
 def promote(root, summary):
@@ -196,6 +201,35 @@ def previous_revision(root, previous):
     if core.digest(raw) != evaluation_hash:
         raise ValueError("RESEARCH_EVALUATION_INTEGRITY")
     return json.loads(raw)
+
+
+def advances_summary(root, older, newer):
+    """Check revision order and retention of every previously sealed price."""
+    earlier = older["cohorts"]
+    later = newer["cohorts"]
+    if not earlier.keys() <= later.keys() or earlier == later:
+        return False
+    for key, entry in later.items():
+        prior = earlier.get(key)
+        if prior == entry:
+            continue
+        if prior is not None and (
+            entry["input_hash"] != prior["input_hash"]
+            or stamp(entry["evaluated_at"]) <= stamp(prior["evaluated_at"])
+        ):
+            return False
+
+        revision = previous_revision(root, entry)
+        prior_revision = previous_revision(root, prior)
+        if revision.get("input_hash") != entry["input_hash"] or (
+            prior is not None and prior_revision.get("input_hash") != prior["input_hash"]
+        ):
+            raise ValueError("RESEARCH_EVALUATION_INTEGRITY")
+        checkpoints = price_seals(revision)
+        for ticker, sealed in price_seals(prior_revision).items():
+            if not sealed.items() <= checkpoints.get(ticker, {}).items():
+                return False
+    return True
 
 
 def save_evaluation(root, summary, plan, rows, evaluated_at):

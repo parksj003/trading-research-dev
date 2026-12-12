@@ -2,6 +2,7 @@
 import copy
 import itertools
 import json
+from shutil import copytree
 
 import pandas as pd
 import pytest
@@ -149,6 +150,119 @@ def test_summary_restore_preserves_completed_price_seals(tmp_path):
     assert (root / "previous-summary.json").read_bytes() == latest
     assert all(path.read_bytes() == raw for path, raw in evaluations.items())
     assert store.evaluate(root, "US", DAY, lambda *_: corrected, LATE) == invalidated
+
+
+@pytest.fixture(scope="module")
+def captured_study(tmp_path_factory):
+    fixture = tmp_path_factory.mktemp("captured-study")
+    repo = fixture / "git"
+    root = fixture / "study"
+    assert store.capture(root, repo, pinned_repo(repo), READY) == "ready"
+    return root
+
+
+@pytest.fixture(scope="module")
+def five_day_study(tmp_path_factory, captured_study):
+    root = copytree(captured_study, tmp_path_factory.mktemp("five-day-study") / "study")
+    plan = freeze()
+    prices = bars(plan)
+    five = cohort.core.offset("US", plan["entry_session"], 4)
+    rows = store.evaluate(root, "US", DAY, lambda *_: prices.loc[:five], session_time("US", five, "close"))
+    assert {row["strategy"] for row in rows if row["horizon"] == 5 and row["status"] == "complete"} == {
+        "sequential", "equal10",
+    }
+    return root, plan, prices
+
+
+def json_snapshot(root):
+    return {path.relative_to(root): path.read_bytes() for path in root.rglob("*.json")}
+
+
+@pytest.mark.parametrize(("stale_file", "corrected"), [
+    pytest.param("recovery-summary.json", True, id="stale-recovery-corrected"),
+    pytest.param("summary.json", False, id="stale-primary-unchanged"),
+    pytest.param("summary.json", True, id="stale-primary-corrected"),
+])
+def test_summary_rollback_preserves_price_seals(tmp_path, five_day_study, stale_file, corrected):
+    source, plan, prices = five_day_study
+    root = copytree(source, tmp_path / "study")
+    summary = root / "summary.json"
+    previous = root / "previous-summary.json"
+    last_good = summary.read_bytes()
+    (root / stale_file).write_bytes(previous.read_bytes())
+    if corrected:
+        prices = prices.copy()
+        prices.loc[plan["entry_session"], "Open"] = 103
+    else:
+        ten = cohort.core.offset("US", plan["entry_session"], 9)
+        rows = store.evaluate(root, "US", DAY, lambda *_: prices.loc[:ten], session_time("US", ten, "close"))
+        assert len(rows) == 6
+        assert {(row["strategy"], row["horizon"], row["status"]) for row in rows} == {
+            (strategy, horizon, status)
+            for strategy in ("sequential", "equal10")
+            for horizon, status in ((5, "complete"), (10, "complete"), (20, "pending"))
+        }
+        assert previous.read_bytes() == last_good
+        last_good = summary.read_bytes()
+
+    rows = store.evaluate(root, "US", DAY, lambda *_: prices, LATE)
+    assert len(rows) == 6
+    assert {(row["strategy"], row["horizon"]) for row in rows} == {
+        (strategy, horizon) for strategy in ("sequential", "equal10") for horizon in (5, 10, 20)
+    }
+    if corrected:
+        assert [(row["status"], row["reasons"], row["return_pct"]) for row in rows] == [
+            ("withheld", ["VALIDATED_PRICE_PATH_CHANGED"], None),
+        ] * 6
+    else:
+        assert all(row["status"] == "complete" and row["return_pct"] is not None for row in rows)
+    assert previous.read_bytes() == last_good
+    assert (root / "recovery-summary.json").read_bytes() == summary.read_bytes()
+    stored = json.loads(summary.read_bytes())["body"]["cohorts"][f"US/{DAY}"]["rows"]
+    assert [(row["status"], row["reasons"], row["return_pct"]) for row in stored] == [
+        (row["status"], row["reasons"], row["return_pct"]) for row in rows
+    ]
+
+
+@pytest.mark.parametrize("damage", ["missing", "invalid-json", "wrong-checksum"])
+def test_stale_summary_with_unusable_recovery_does_not_write(tmp_path, five_day_study, damage):
+    source, _, _ = five_day_study
+    root = copytree(source, tmp_path / "study")
+    recovery = root / "recovery-summary.json"
+    (root / "summary.json").write_bytes((root / "previous-summary.json").read_bytes())
+    if damage == "missing":
+        recovery.unlink()
+    elif damage == "invalid-json":
+        recovery.write_bytes(b"{")
+    else:
+        envelope = json.loads(recovery.read_bytes())
+        envelope["sha256"] = "0" * 64
+        recovery.write_text(json.dumps(envelope), encoding="utf-8")
+
+    before = json_snapshot(root)
+    with pytest.raises(ValueError):
+        store.evaluate(root, "US", DAY, lambda *_: pytest.fail("read prices during recovery"), LATE)
+    assert json_snapshot(root) == before
+
+
+def test_summary_restore_rejects_conflicting_price_seals(tmp_path, captured_study, five_day_study):
+    source, plan, prices = five_day_study
+    root = copytree(source, tmp_path / "study")
+    alternate = copytree(captured_study, tmp_path / "alternate")
+    corrected = prices.copy()
+    corrected.loc[plan["entry_session"], "Open"] = 103
+    rows = store.evaluate(alternate, "US", DAY, lambda *_: corrected, LATE)
+    assert all(row["status"] == "complete" for row in rows)
+
+    for path in (alternate / "evaluations").glob("*.json"):
+        target = root / path.relative_to(alternate)
+        if not target.exists():
+            target.write_bytes(path.read_bytes())
+    (root / "recovery-summary.json").write_bytes((alternate / "summary.json").read_bytes())
+    before = json_snapshot(root)
+    with pytest.raises(ValueError, match="RESEARCH_SUMMARY_RECOVERY_REQUIRED"):
+        store.evaluate(root, "US", DAY, lambda *_: pytest.fail("read prices during recovery"), LATE)
+    assert json_snapshot(root) == before
 
 
 @pytest.mark.parametrize("identified", [False, True])
