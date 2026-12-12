@@ -110,7 +110,9 @@ def summary_bytes(body):
 def load_summary(root, contract_hash):
     path = root / "summary.json"
     if not path.is_file():
-        if (root / "previous-summary.json").exists():
+        if ((root / "previous-summary.json").exists()
+                or any((root / "inputs").rglob("*.json"))
+                or any((root / "evaluations").glob("*.json"))):
             raise ValueError("RESEARCH_SUMMARY_RECOVERY_REQUIRED")
         return {"version": "v1", "model": "conditional_open", "contract_hash": contract_hash, "cohorts": {}}
     raw = path.read_bytes()
@@ -140,18 +142,36 @@ def safe_key(market, session):
     return f"{market}/{session}"
 
 
-def seal_prices(rows, previous):
-    """Keep validated price prefixes across invalidation and retries."""
-    seals = dict(previous.get("seals", {}))
+def price_seals(previous):
+    if previous.get("seals"):
+        # Legacy per-strategy hashes cannot certify a shared price history.
+        raise ValueError("RESEARCH_PRICE_SEAL_REVIEW_REQUIRED")
+    return {ticker: dict(checkpoints) for ticker, checkpoints in previous.get("price_seals", {}).items()}
+
+
+def extend_price_seals(rows, previous):
+    seals = price_seals(previous)
     for row in rows:
         if row["status"] not in COMPLETE:
             continue
-        key = f"{row['strategy']}/{row['horizon']}"
-        signature = cohort.identity(row.get("trades", {}))
-        if seals.setdefault(key, signature) != signature:
-            row.update(status="withheld", reasons=["VALIDATED_PRICE_PATH_CHANGED"],
-                       return_pct=None, costs_pct=None, filled=None)
+        for ticker, trade in row.get("trades", {}).items():
+            checkpoints = seals.setdefault(ticker, {})
+            day, fingerprint = trade["price_through"], trade["price_hash"]
+            if checkpoints.setdefault(day, fingerprint) != fingerprint:
+                raise ValueError("SHARED_PRICE_EVIDENCE_CONFLICT")
     return seals
+
+
+def previous_revision(root, previous):
+    if not previous:
+        return {}
+    evaluation_hash = previous["evaluation_hash"]
+    if not re.fullmatch("[0-9a-f]{64}", evaluation_hash):
+        raise ValueError("RESEARCH_EVALUATION_INTEGRITY")
+    raw = (root / "evaluations" / (evaluation_hash + ".json")).read_bytes()
+    if core.digest(raw) != evaluation_hash:
+        raise ValueError("RESEARCH_EVALUATION_INTEGRITY")
+    return json.loads(raw)
 
 
 def save_evaluation(root, summary, plan, rows, evaluated_at):
@@ -163,17 +183,8 @@ def save_evaluation(root, summary, plan, rows, evaluated_at):
         raise ValueError("RESEARCH_INPUT_CONFLICT")
     if previous and stamp(previous["evaluated_at"]) > stamp(evaluated_at):
         raise ValueError("OLDER_EVALUATION")
-    old = {}
-    if previous:
-        evaluation_hash = previous["evaluation_hash"]
-        if not re.fullmatch("[0-9a-f]{64}", evaluation_hash):
-            raise ValueError("RESEARCH_EVALUATION_INTEGRITY")
-        path = root / "evaluations" / (evaluation_hash + ".json")
-        raw = path.read_bytes()
-        if core.digest(raw) != previous["evaluation_hash"]:
-            raise ValueError("RESEARCH_EVALUATION_INTEGRITY")
-        old = json.loads(raw)
-    revision = dict(input_hash=plan_hash, rows=rows, seals=seal_prices(rows, old))
+    old = previous_revision(root, previous)
+    revision = dict(input_hash=plan_hash, rows=rows, price_seals=extend_price_seals(rows, old))
     revision_hash = cohort.identity(revision)
     if previous and previous["evaluated_at"] == evaluated_at and previous["evaluation_hash"] != revision_hash:
         raise ValueError("EVALUATION_TIME_CONFLICT")
@@ -238,7 +249,8 @@ def evaluate(root, market, session, load_prices, now):
         plan = original["plan"]
         if safe_key(plan["market"], plan["session"]) != key:
             raise ValueError("RESEARCH_INPUT_IDENTITY")
-        rows = cohort.evaluate(plan, load_prices, now)
+        old = previous_revision(root, summary["cohorts"].get(key))
+        rows = cohort.evaluate(plan, load_prices, now, price_seals(old))
         save_evaluation(root, summary, plan, rows, now)
         return rows
 

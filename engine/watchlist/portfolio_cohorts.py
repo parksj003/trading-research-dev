@@ -75,10 +75,29 @@ def select_edition(events, cutoff):
         available, evidence = source_time(event)
         if available >= cutoff or evidence >= cutoff:
             continue
-        key = (event["kind"], event["commit"], event.get("manifest_hash"), available.isoformat())
-        if key not in known or evidence < stamp(known[key]["evidence_at"]):
-            known[key] = event
-    ordered = sorted(known.values(), key=lambda item: source_time(item)[0])
+        key = (event["kind"], event["commit"], available.isoformat())
+        known.setdefault(key, []).append(event)
+    ordered = []
+    for key in sorted(known):
+        versions = sorted(known[key], key=core.encode)
+        merged = dict(versions[0])
+        receipt = {}
+        for version in versions:
+            for field, value in version.get("receipt", {}).items():
+                if value is not None and field not in ("evidence_at", "first_observed_at"):
+                    if field in receipt and receipt[field] != value:
+                        return None, versions, "CONFLICTING_EDITION_EVIDENCE"
+                    receipt[field] = value
+        merged["evidence_at"] = max(versions, key=lambda v: stamp(v["evidence_at"]))["evidence_at"]
+        manifests = {v["manifest_hash"] for v in versions if v.get("manifest_hash")}
+        if len(manifests) > 1:
+            return None, versions, "CONFLICTING_EDITION_EVIDENCE"
+        if manifests:
+            merged["manifest_hash"] = manifests.pop()
+        if receipt:
+            merged["receipt"] = receipt
+        ordered.append(merged)
+    ordered.sort(key=lambda item: source_time(item)[0])
     if any(source_time(a)[0] == source_time(b)[0] for a, b in zip(ordered, ordered[1:])):
         return None, ordered, "AMBIGUOUS_EDITION_ORDER"
     current = None
@@ -225,7 +244,7 @@ def freeze(evidence, events, read_snapshot, now):
         raise ValueError("DECISION_WINDOW_NOT_CLOSED")
     selected, lineage, reason = select_edition(events, cutoff)
     result = dict(market=market, session=day, entry_session=entry, cutoff=cutoff.isoformat(),
-                  observed_through=through.isoformat(), source_evidence_hash=identity(evidence),
+                  observed_through=through.isoformat(), source_evidence_hash=identity(dict(evidence, events=lineage)),
                   lineage=lineage, edition=selected, screen={}, eligible=[], plans={}, caps={})
     if evidence.get("complete") is not True or through < cutoff:
         reason = "DECISION_EVIDENCE_INCOMPLETE"
@@ -261,7 +280,8 @@ def tracked_prices(load_prices, market, ticker):
     if frame is None or frame.empty:
         return pd.DataFrame()
     try:
-        return price_frame(frame)
+        frame = price_frame(frame)
+        return engine._completed_cached_bars(Path(), frame, market)
     except (TypeError, ValueError):
         return pd.DataFrame()
 
@@ -283,6 +303,15 @@ def track_bars(frame, plan, last_day):
     return bars.loc[bars.index.isin(sessions)]
 
 
+def price_prefix_hash(frame):
+    """Reuse price serialization and retain the independent halt attestations."""
+    attestations = [
+        [str(day.date()), truth(row.get("_halt_verified")), str(row.get("_halt_evidence") or "")]
+        for day, row in frame.iterrows() if truth(row.get("IsHalt"))
+    ]
+    return identity(dict(prices=frame_hash(frame), halt_attestations=attestations))
+
+
 def simulate_order(plan, candidate, frame, end, last_day):
     basis = PRICE_BASIS[plan["market"]]
     anchor = pd.Timestamp(plan["session"])
@@ -297,7 +326,7 @@ def simulate_order(plan, candidate, frame, end, last_day):
 
     def known(status, through, **facts):
         prefix = bars.loc[:through]
-        return dict(status=status, price_hash=frame_hash(prefix),
+        return dict(status=status, price_hash=price_prefix_hash(prefix),
                     price_through=through.date().isoformat(), **facts)
 
     entry_price = None
@@ -307,7 +336,13 @@ def simulate_order(plan, candidate, frame, end, last_day):
         if day not in bars.index:
             return {"status": "withheld", "reason": "PRICE_SESSION_MISSING"}
         row = bars.loc[day]
-        confirmed_halt = truth(row.get("IsHalt")) and truth(row.get("_session_confirmed"))
+        halt = truth(row.get("IsHalt"))
+        confirmed_halt = (halt and truth(row.get("_session_confirmed"))
+                          and truth(row.get("_halt_verified"))
+                          and isinstance(row.get("_halt_evidence"), str)
+                          and bool(row["_halt_evidence"].strip()))
+        if halt and not confirmed_halt:
+            return {"status": "withheld", "reason": "HALT_EVIDENCE_UNVERIFIED"}
         if confirmed_halt:
             if day == start:
                 return known("unfilled", day, reason="ENTRY_HALT")
@@ -378,7 +413,7 @@ def pending_rows(plan):
     ]
 
 
-def evaluate(plan, load_prices, evaluated_at):
+def evaluate(plan, load_prices, evaluated_at, price_seals=None):
     cutoff = stamp(evaluated_at)
     if cutoff < stamp(plan["cutoff"]):
         raise ValueError("EVALUATION_BEFORE_DECISION")
@@ -388,9 +423,18 @@ def evaluate(plan, load_prices, evaluated_at):
     eligible = {row["ticker"]: row for row in plan["eligible"]}
     through = closed_through(market, cutoff)
     decisions = {}
+    changed = set()
+    for ticker, seals in (price_seals or {}).items():
+        paths[ticker] = tracked_prices(load_prices, market, ticker)
+        for day, expected in seals.items():
+            prefix = paths[ticker].loc[plan["session"]:day]
+            if prefix.empty or price_prefix_hash(prefix) != expected:
+                changed.add(ticker)
     for row in rows:
         strategy, days = row["strategy"], row["horizon"]
         end = cal.session_offset(pd.Timestamp(plan["entry_session"]), days - 1)
+        if changed.intersection(o["ticker"] for o in plan["plans"].get(strategy, [])):
+            row.update(status="withheld", reasons=["VALIDATED_PRICE_PATH_CHANGED"])
         if row["status"] == "withheld":
             continue
         if market == "KR" and end.year > 2026:

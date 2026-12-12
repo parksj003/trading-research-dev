@@ -200,9 +200,10 @@
     "requirements-dev.txt": "5c111338ef2426a1ada1d3bdd7634bebf7ae02a2dd85ea775efd93aced78d3ca",
     "app/portfolio_cohorts_view.py": "0752c42b4ad23ff82ae881107a0bba7a61fe1e12069ea33394c90790395eeb94",
     "app/tests/test_portfolio_cohorts_view.py": "cfc858a31f24e04bc98abd06863fce0d88bbe31a57b540b5993d7da925f524ea",
-    "engine/tests/test_portfolio_cohorts.py": "a6b52fe22f8785f75097d82faac23c568de38e2ee4d066cce9ebd5cb629db1e4",
-    "engine/watchlist/PORTFOLIO_COHORTS.md": "91050132ec92bed23adf60312f34d1a1b63b73d0cc1c2ef26ff997f181ae846a",
-    "engine/watchlist/portfolio_cohort_store.py": "e6eee094a4738d6f5b0eda8120122d182f5328f4c66d22917bf671a00020813e",
-    "engine/watchlist/portfolio_cohorts.py": "9283de2255c98edd90d5d8d245168f396239e4ef47fbfb3661a99d589f0b229a"
+    "engine/tests/test_portfolio_cohorts.py": "8bf87ca344ae57e47c9347570d76f459c21ef18b89187c95a500f9375e88229b",
+    "engine/watchlist/PORTFOLIO_COHORTS.md": "3e86ceaff4e66c5114d0614070a32aab3d02aadc66500fda591740e5214660ff",
+    "engine/watchlist/portfolio_cohort_store.py": "db14c211e3863e40f098bd89de9d2f50aaaee0d73c9278a27d6424a7bc132794",
+    "engine/watchlist/portfolio_cohorts.py": "2c24dedf81dc799ca6beeb38e9eb42358d4404d73531041277ac87cdb2e639df",
+    "engine/tests/test_portfolio_cohort_fixes.py": "25f48d7abf839c8216878e4551611f5149d6e583d182e31bce31d4ac9946eb45"
   }
 }

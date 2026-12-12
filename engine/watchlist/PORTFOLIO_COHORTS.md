@@ -32,7 +32,12 @@ files and exit research registries are outside this path.
   The existing sizing slippage parameter remains an independent risk buffer.
 - First check that the scheduled session closed by evaluation time. Verify
   the signal price anchor and price basis. On the entry session a confirmed
-  halt is a nonfill. Otherwise require verified open and basis before applying
+  halt is a nonfill. A halt requires independent, reviewed source evidence in
+  `_halt_evidence` and `_halt_verified=True`, in addition to `IsHalt`.
+  These optional private cache attestations are consumed only when present.
+  Existing inferred `IsHalt` flags, zero volume or missing prices alone cannot
+  certify a halt. Without that evidence the path is withheld, including during
+  holding. The research never manufactures or collects halt attestations. Otherwise require verified open and basis before applying
   the frozen two-sided buy zone and stop. A valid open beyond those boundaries
   is a nonfill. A missing or unverified open is withheld. A fill requires
   verified OHLC to resolve a possible same-day stop. The entry-day low can hit
@@ -94,3 +99,29 @@ Restore a verified prior summary while the feature is OFF if pointer recovery
 is required. Keep this directory outside public Git history. The existing
 validation page reads only the summary and only after explicit selection
 when enabled. OFF performs no research I/O.
+
+## Review fixes and existing results
+
+Market-specific cache finality is checked through the official engine's
+existing read gate before any simulation. In particular, an old acquisition
+flag on a KR special session cannot certify its close.
+
+Completed trades seal cohort/ticker price prefixes, including independent
+halt attestations. Before evaluating any strategy or horizon, every saved
+prefix is checked against the same filtered price input. A changed or missing
+prefix withholds all plans using that ticker, including newly maturing and
+pending horizons. The original checkpoints survive withheld evaluations.
+Normal extensions are hashed only through the previously sealed dates.
+
+Duplicate evidence is merged within the decision cutoff without depending
+on input order. Conflicting receipt fields or manifest hashes withhold the
+edition. A missing summary with existing inputs or evaluations requires
+explicit recovery. This also conservatively stops a retry after an interrupted
+first capture. Preserve the files and restore a verified summary before retrying.
+
+The calculation contract hashes changed with these fixes. Existing sealed
+directories from an earlier calculation contract remain protected by the
+version/hash guard. Keep those results intact and use a separate private output
+root for the revised calculation contract. No historical outcome migration or
+price reconstruction is performed. Legacy per-strategy seals are rejected if
+present without the original shared price evidence.

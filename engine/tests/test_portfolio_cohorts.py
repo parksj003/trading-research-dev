@@ -53,7 +53,7 @@ def freeze(rows=None):
 def bars(plan):
     days = core.calendar(plan["market"]).sessions_in_range(DAY, "2026-12-08")
     h = pd.DataFrame(dict(Open=100.0, High=112.0, Low=99.0, Close=110.0,
-                          _raw_open_valid=True, _raw_ohlc_valid=True, _session_confirmed=True,
+                          _raw_open_valid=True, _raw_ohlc_valid=True, _session_confirmed=True, _session_finality_version=3,
                           _base_price_basis=cohort.PRICE_BASIS["US"], IsHalt=False), index=days)
     h.loc[DAY, "Close"] = 100
     return h
@@ -156,6 +156,9 @@ def test_execution_priority(case, status, facts):
         frame.loc[start, "_base_price_basis"] = "unverified"
     if case == "deferred_exit":
         frame.loc[core.offset("US", start, 4), ["IsHalt", "Open"]] = [True, float("nan")]
+    if case in ("halt", "deferred_exit"):
+        frame["_halt_verified"] = frame["IsHalt"]
+        frame["_halt_evidence"] = "synthetic independently verified halt"
     result = cohort.evaluate(plan, lambda *_: frame, LATE)[0]
     assert result["status"] == status
     assert result["trades"]["SYN00"][facts[0]] == facts[1]
