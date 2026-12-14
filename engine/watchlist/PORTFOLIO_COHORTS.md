@@ -1,7 +1,7 @@
 # Issue #13 V1.1 Phase 1A
 
-Development-only, offline Phase 1A. The main publisher, schedules, official
-files and exit research registries are outside this path.
+Phase 1A runs offline through a separate command that is OFF by default.
+The Watchlist publisher, official ledgers and exit research run independently.
 
 ## Frozen simulation contract
 
@@ -38,8 +38,8 @@ files and exit research registries are outside this path.
   A halt still requires the expected price basis and no split on that bar.
   Existing inferred `IsHalt` flags, zero volume or missing prices alone cannot
   certify a halt. Without that evidence the path is withheld, including during
-  holding. The research never manufactures or collects halt attestations. Otherwise require verified open and basis before applying
-  the frozen two-sided buy zone and stop. A valid open beyond those boundaries
+  holding. Otherwise require verified open and basis before applying the
+  frozen two-sided buy zone and stop. A valid open beyond those boundaries
   is a nonfill. A missing or unverified open is withheld. A fill requires
   verified OHLC to resolve a possible same-day stop. The entry-day low can hit
   the stop after the modeled opening fill. For later bars check a confirmed
@@ -65,8 +65,8 @@ files and exit research registries are outside this path.
 
 ## Offline entry points
 
-From `engine/`, with `PORTFOLIO_COHORTS_ENABLED=true` only for an approved
-isolated run:
+Run from the repository root. Set `PORTFOLIO_COHORTS_ENABLED=true` only for
+an approved isolated run.
 
 ```sh
 python -m watchlist.portfolio_cohort_store capture --repo PRIVATE_CHECKOUT --evidence RECEIPTS.json --output-root PRIVATE_OUTPUT
@@ -88,24 +88,94 @@ The nightly/core files are read by their pinned commit and verified against
 the manifest. Attestations, completeness and screen settings must come from
 the approved private operating path. Git timestamps, a current checkout, or
 synthetic test data do not establish these facts. Unknown evidence remains
-withheld. Trusted caches use the same local pickle reader as exit research.
-The module neither fetches prices nor installs a scheduler.
+withheld. The command uses the existing local cache reader and market-specific
+session-finality checks. Supply a trusted private cache in a separate directory.
+Both commands exit before any evidence, cache, or output access when OFF.
+
+## Split and halt evidence
+
+The input cache must carry reviewed split coverage for the ticker and session
+on each bar used for the signal anchor, entry or holding path. The trusted
+cache preparer attaches the following columns to the private price frames.
+
+| Market | Numeric value | `_split_source` | Evidence behind the value |
+| --- | --- | --- | --- |
+| KR | `_split_ratio` | `krx:corporate_actions` | Reviewed KRX corporate-action records covering the listed security and session, aligned to the pykrx adjusted-price series |
+| US | `Stock Splits` | `yfinance:actions=True` | Reviewed corporate-action results from an explicit actions request, aligned by ticker and session to the Yahoo adjusted-price series |
+
+For both markets `_split_evidence` is the lowercase SHA-256 of the retained
+review record. The review must establish coverage, identity, effective date,
+and the provider's meaning of the reported value. It must distinguish an
+explicit zero from a blank, inferred, or omitted result. Retain the source
+record, review record and private cache together. The engine checks the
+supported source and reference format on the trusted input and seals these
+values with the prices. The existing pykrx adjusted OHLCV and the official
+Yahoo price download alone provide insufficient corporate-action evidence.
+Zero certifies no split only when the evidence fields are present and valid.
+Any nonzero ratio or unverified value withholds the affected evaluation,
+including on a confirmed halt. An attestation correction changes the saved
+price prefix even when its numeric value stays zero.
+
+The KR coverage guard remains through 2026. Next-session entry and maturities
+requiring 2027 calendar review fail with `CALENDAR_REVIEW_EXPIRED`. The guard
+requires reviewed KRX cash-market closures and exceptional trading hours
+before extension. December 2026 entry dates can yield valid shorter horizons
+while a 20-session maturity is withheld.
+
+## Private snapshot and backup
 
 The output subdirectory `portfolio_cohorts/v1/` holds the contract,
 immutable inputs by market and session, content-addressed evaluation
 revisions for changed results, any late evidence receipts, and a checksummed
-atomic summary. A late receipt records lineage without rewriting the decision. Repeated
-identical results do not create new revisions. Old cutoffs cannot overwrite
-newer evaluations. The writer saves `recovery-summary.json` after the
-immutable evaluation and before replacing `summary.json`. A later write
-reconciles a valid stale summary with this latest recovery copy. If
-`summary.json` is missing, restore it from the verified latest
-`recovery-summary.json` while the feature is OFF. Keep the recovery copy
-current and do not roll it back with `previous-summary.json`. If the latest
-recovery copy is unavailable, keep the study on hold and preserve its files
-for review. Keep this directory outside public Git history. The existing
-validation page reads only the summary and only after explicit selection
-when enabled. OFF performs no research I/O.
+atomic summary. A late receipt records lineage without rewriting the frozen
+decision. Identical results reuse the existing revision. Under the writer
+lock, capture and evaluate verify the contract, compare summaries, check the
+input, and measure the proposed summary before writing any JSON. An envelope
+larger than 4,000,000 bytes halts with `RESEARCH_SUMMARY_LIMIT` and leaves
+the JSON file list and bytes intact, including stale summary copies.
+
+`committed-summary.json` is the checksummed commit record. A first capture
+initializes that record and the two mirrors to an empty summary before staging
+the first input. A write stages the immutable input and evaluation revision,
+retains the preceding committed summary in `previous-summary.json`, then
+replaces the commit record atomically. It next replaces
+`recovery-summary.json` and `summary.json`. Input and revision files staged
+before the commit point can be reused on retry and confer no price seals by
+themselves. The next writer verifies every available summary against the
+commit record. It resumes only if all price seals and evaluation ordering
+are preserved, including when both mirrors were restored to older copies.
+
+Keep the full tree in private, persistent storage outside official publishing
+paths and Git history. While the writer is stopped, back up `contract.json`,
+`inputs/`, `evaluations/`, `late-evidence/`, `summary.json`,
+`recovery-summary.json`, `previous-summary.json`, and
+`committed-summary.json` together when present.
+Verify the snapshot in a separate temporary root before restoring it. Inspect
+the contract, commit digest, and referenced revision digests against the
+latest independently retained backup or commit digest. If a nonempty store
+has a missing or damaged commit record or mirror, hold the study for manual
+recovery from a verified backup. During an interrupted empty initialization,
+the verified empty record permits the missing mirrors to be initialized on
+retry. A coherent rollback of the commit record and all comparable summaries,
+including restoration of an entire older store, requires independent proof
+of the latest state to detect. A surviving unreferenced evaluation can also be
+an interrupted write. The atomic replacement order protects against process
+interruption. Filesystem and power-loss durability require separate verification.
+
+The app needs only a copy of the checksummed `summary.json` and the
+approved `contract_hash` pin. A separately managed private GitHub Release
+can hold that one asset under the `portfolio-cohorts-v1` tag. Give the app
+read-only contents access scoped to that private repository. The review and
+export process and access provisioning are separate from this command.
+
+Track the byte count of the primary summary and the cohort count to estimate
+capacity. A synthetic two-candidate US cohort occupied about 3.8 KB in the
+summary after all horizons matured. At roughly 500 annual KR and US cohorts,
+the 4 MB cap would be reached around 2.1 years from the start of collection.
+The private backup tree includes an extra copy of the summary in the commit
+record and grows as evaluations and immutable inputs accrue.
+Recheck the projection with prospective data and plan a storage change before
+the projected cap date.
 
 ## Review fixes and existing results
 
@@ -114,7 +184,7 @@ existing read gate before any simulation. In particular, an old acquisition
 flag on a KR special session cannot certify its close.
 
 Completed trades seal cohort/ticker price prefixes, including independent
-halt attestations. Before evaluating any strategy or horizon, every saved
+halt and split attestations. Before evaluating any strategy or horizon, every saved
 prefix is checked against the same filtered price input. A changed or missing
 prefix withholds all plans using that ticker, including newly maturing and
 pending horizons. The original checkpoints survive withheld evaluations.
@@ -122,10 +192,9 @@ Normal extensions are hashed only through the previously sealed dates.
 
 Duplicate evidence is merged within the decision cutoff by the original
 publication activity, independently of input order. Conflicting availability,
-receipt fields or manifest hashes withhold the edition. A missing summary
-with existing inputs or evaluations requires recovery from the latest copy.
-An interrupted first capture that did not produce a recovery copy also
-requires review before retrying.
+receipt fields or manifest hashes withhold the edition. An established study
+with a missing or inconsistent commit record requires independent recovery
+evidence before retrying.
 
 The calculation contract hashes changed with these fixes. Existing sealed
 directories from an earlier calculation contract remain protected by the

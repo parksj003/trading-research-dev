@@ -2,6 +2,7 @@
 from collections import Counter, defaultdict
 from datetime import timedelta
 from importlib.metadata import version
+from numbers import Real
 from pathlib import Path
 import math
 import re
@@ -15,6 +16,10 @@ from .session_calendar import calendar_policy
 
 HORIZONS = (5, 10, 20)
 STRATEGIES = ("sequential", "equal10")
+SPLIT_EVIDENCE = {
+    "KR": ("_split_ratio", "krx:corporate_actions"),
+    "US": ("Stock Splits", "yfinance:actions=True"),
+}
 POLICY = {
     "version": "v1", "model": "conditional_open", "principal": 100,
     "minutes_before_open": 1, "fee_per_leg": 0.0015, "horizons": HORIZONS,
@@ -24,6 +29,7 @@ POLICY = {
     "cohort_key": "market_core_session",
     "entry": "frozen_two_sided_zone_no_retry",
     "price_basis": {"KR": "pykrx:date:adjusted=True", "US": "yfinance:auto_adjust=True"},
+    "split_evidence": SPLIT_EVIDENCE,
     "cost_assumption": "all_in_per_side_rate_KR_US",
     "paired_complete_statuses": ["complete", "unfilled", "no_candidate"],
 }
@@ -45,7 +51,8 @@ def contract():
     root = Path(__file__).parent
     sources = (
         "portfolio_cohorts.py", "portfolio_cohort_store.py", "trend_watchlist.py",
-        "exit_policy_experiments.py", "session_calendar.py", "market_intelligence.py",
+        "exit_policy_experiments.py", "exit_experiment_publish.py", "session_calendar.py",
+        "market_intelligence.py",
     )
     return dict(
         POLICY, source_hashes={name: core.digest((root / name).read_bytes()) for name in sources},
@@ -300,15 +307,33 @@ def tracked_prices(load_prices, market, ticker):
         return pd.DataFrame()
 
 
-def continuous_price_basis(row, basis):
+def split_attestation(row, market):
+    field, expected_source = SPLIT_EVIDENCE[market]
+    source, evidence = row.get("_split_source"), row.get("_split_evidence")
+    raw = row.get(field)
+    if (not isinstance(source, str) or source != expected_source
+            or not isinstance(evidence, str) or not re.fullmatch(r"[0-9a-f]{64}", evidence)
+            or isinstance(raw, bool) or not isinstance(raw, Real)):
+        return None
+    try:
+        ratio = core.number(raw)
+    except OverflowError:
+        return None
+    if ratio is None or ratio < 0 or (ratio == 0 and raw != 0):
+        return None
+    return source, evidence, ratio
+
+
+def continuous_price_basis(row, market):
     observed = row.get("_base_price_basis")
-    return isinstance(observed, str) and observed == basis and core.number(row.get("Stock Splits", 0)) == 0
+    split = split_attestation(row, market)
+    return isinstance(observed, str) and observed == PRICE_BASIS[market] and split is not None and split[2] == 0
 
 
-def open_valid(row, basis):
+def open_valid(row, market):
     value = core.number(row.get("Open"))
     return (value is not None and value > 0 and truth(row.get("_raw_open_valid"))
-            and truth(row.get("_session_confirmed")) and continuous_price_basis(row, basis))
+            and truth(row.get("_session_confirmed")) and continuous_price_basis(row, market))
 
 
 def track_bars(frame, plan, last_day):
@@ -321,36 +346,40 @@ def track_bars(frame, plan, last_day):
     return bars.loc[bars.index.isin(sessions)]
 
 
-def price_prefix_hash(frame):
-    """Reuse price serialization and retain the independent halt attestations."""
-    attestations = [
-        [str(day.date()), truth(row.get("_halt_verified")), str(row.get("_halt_evidence") or "")]
-        for day, row in frame.iterrows() if truth(row.get("IsHalt"))
-    ]
-    return identity(dict(prices=frame_hash(frame), halt_attestations=attestations))
+def price_prefix_hash(frame, market):
+    """Seal the official price serialization and the private evidence."""
+    halts, splits = [], []
+    for day, row in frame.iterrows():
+        split = split_attestation(row, market)
+        if split is None:
+            return None
+        splits.append(split)
+        if truth(row.get("IsHalt")):
+            halts.append([str(day.date()), truth(row.get("_halt_verified")), str(row.get("_halt_evidence") or "")])
+    return identity(dict(prices=frame_hash(frame), halt_attestations=halts, split_attestations=splits))
 
 
 def simulate_order(plan, candidate, frame, end, last_day):
-    basis = PRICE_BASIS[plan["market"]]
+    market = plan["market"]
     anchor = pd.Timestamp(plan["session"])
     start = pd.Timestamp(plan["entry_session"])
     bars = track_bars(frame, plan, last_day)
     if anchor not in bars.index:
         return {"status": "withheld", "reason": "SIGNAL_ANCHOR_MISSING"}
     base = bars.loc[anchor]
-    if (not row_valid(base) or base.get("_base_price_basis") != basis
+    if (not continuous_price_basis(base, market) or not row_valid(base)
             or not math.isclose(float(base.Close), candidate["last_close"], rel_tol=1e-6)):
         return {"status": "withheld", "reason": "SIGNAL_ANCHOR_INVALID"}
 
     def known(status, through, **facts):
         prefix = bars.loc[:through]
-        return dict(status=status, price_hash=price_prefix_hash(prefix),
+        return dict(status=status, price_hash=price_prefix_hash(prefix, market),
                     price_through=through.date().isoformat(), **facts)
 
     entry_price = None
     exit_due = False
     stop = candidate["stop_price"]
-    for day in core.calendar(plan["market"]).sessions_in_range(start, last_day):
+    for day in core.calendar(market).sessions_in_range(start, last_day):
         if day not in bars.index:
             return {"status": "withheld", "reason": "PRICE_SESSION_MISSING"}
         row = bars.loc[day]
@@ -362,13 +391,13 @@ def simulate_order(plan, candidate, frame, end, last_day):
         if halt and not confirmed_halt:
             return {"status": "withheld", "reason": "HALT_EVIDENCE_UNVERIFIED"}
         if confirmed_halt:
-            if not continuous_price_basis(row, basis):
+            if not continuous_price_basis(row, market):
                 return {"status": "withheld", "reason": "HALT_PRICE_BASIS_UNVERIFIED"}
             if day == start:
                 return known("unfilled", day, reason="ENTRY_HALT")
             exit_due |= day >= end
             continue
-        if truth(row.get("IsHalt")) or not open_valid(row, basis):
+        if not open_valid(row, market):
             return {"status": "withheld", "reason": "OPEN_OR_BASIS_UNVERIFIED"}
         opening = float(row.Open)
         if day == start:
@@ -448,7 +477,7 @@ def evaluate(plan, load_prices, evaluated_at, price_seals=None):
         paths[ticker] = tracked_prices(load_prices, market, ticker)
         for day, expected in seals.items():
             prefix = track_bars(paths[ticker], plan, day)
-            if prefix.empty or price_prefix_hash(prefix) != expected:
+            if prefix.empty or price_prefix_hash(prefix, market) != expected:
                 changed.add(ticker)
     for row in rows:
         strategy, days = row["strategy"], row["horizon"]
