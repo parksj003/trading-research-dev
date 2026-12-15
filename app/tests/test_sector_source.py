@@ -1,0 +1,235 @@
+"""Synthetic evidence only. No published data or network access required."""
+from datetime import datetime, timedelta, timezone
+import gzip
+import hashlib
+import json
+from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock
+
+import pytest
+import pandas as pd
+from streamlit.testing.v1 import AppTest
+
+import app
+import sector_source as source
+from test_bundle_recovery import fixture as core_files
+from test_chart_views import stock_record
+from sector_review_view import load_sector_review
+from test_chart_coverage import grid_script
+
+
+NOW = datetime(2026, 1, 12, 12, tzinfo=timezone.utc)
+URL = "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies"
+LOCAL = {"mode": "local", "dir": "example"}
+
+
+def fixture(market="US", ticker="BRK.B", now=NOW, **changes):
+    kr = market == "KR"
+    checked = now - timedelta(hours=3)
+    policy = "a" * 64
+    row = dict(market=market, ticker=ticker, sub_market="KOSPI" if kr else "SP500",
+               name="Company 0", macro_theme="Theme", sector="Tech")
+    obs = dict(market=market, ticker=ticker, name=row["name"], current_macro_theme="Theme",
+               current_sector="Tech", policy_hash=policy, source_valid=True,
+               retrieved_at=(checked - timedelta(hours=1)).isoformat(),
+               source_as_of=(checked - timedelta(days=1)).date().isoformat(),
+               provider="KRX" if kr else URL, source_urls=["https://data.krx.co.kr/" if kr else URL],
+               raw_sector="전기·전자" if kr else "Health Care",
+               raw_sub_industry="" if kr else "Life Sciences Tools & Services")
+    obs.update(changes)
+    info = dict(status="CHECKED", checked_at=checked.isoformat(), policy_hash=policy,
+                observed=1, blocked=0)
+    state = dict(schema="sector-review-state-1", markets={market: info},
+                 observations={market + ":" + ticker: obs})
+    raw = json.dumps(state).encode()
+    stamp = (now - timedelta(hours=1)).isoformat()
+    doc = dict(schema="sector-review-1", run_id=f"synthetic-{market}-{ticker}", status="ready", generated_at=stamp,
+               state_ref=hashlib.sha256(raw).hexdigest(), automatic_application=False,
+               markets={market: dict(info, status="NOT_DUE")}, candidates=[])
+    payload = json.dumps(doc).encode()
+    man = dict(run_id=doc["run_id"], generated_at=stamp, files={"sector_review.json": {
+        "bytes": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}})
+    doc, status = load_sector_review(payload, man)
+    assert status["status"] == "ready"
+    return SimpleNamespace(man=man, sector_review=doc, sector_review_source=status), row, gzip.compress(raw)
+
+
+def lookup(monkeypatch, **changes):
+    b, row, data = fixture(**changes)
+    read = Mock(return_value=data)
+    monkeypatch.setattr(source, "_read", read)
+    return b, row, read
+
+
+def test_verified_cache_rechecks_identity_expiry_and_corrected_publication(monkeypatch):
+    b, row, read = lookup(monkeypatch)
+    cache = {}
+    before = row.copy()
+    result = source.lookup(b, dict(row, ticker="brk.b"), LOCAL, cache, NOW)
+    assert result.sector == "Health Care" and result.industry == "Life Sciences Tools & Services"
+    assert "수집일" in result.note
+    assert not source.lookup(b, dict(row, name="Other"), LOCAL, cache, NOW).sector
+    assert not source.lookup(b, dict(row, sector="Other"), LOCAL, cache, NOW).sector
+    assert not source.lookup(b, row, LOCAL, cache, NOW + timedelta(days=7, hours=-4)).sector
+    assert read.call_count == 1 and row == before
+    other = dict(LOCAL, dir="other")
+    source.lookup(b, row, other, cache, NOW)
+    assert read.call_count == 2
+    corrected, row, data = fixture(raw_sector="Revised")
+    read.return_value = data
+    assert source.lookup(corrected, row, other, cache, NOW).sector == "Revised"
+    assert read.call_count == 3
+
+
+def test_kr_zero_prefix_and_no_inferred_industry(monkeypatch):
+    b, row, read = lookup(monkeypatch, market="KR", ticker="000123")
+    row["ticker"] = "123"
+    result = source.lookup(b, row, LOCAL, {}, NOW)
+    assert result.sector == "전기·전자" and not result.industry
+    assert "기준일" in result.note
+    assert not source.lookup(b, dict(row, market="US", sub_market="SP500"), LOCAL, {}, NOW).sector
+
+
+@pytest.mark.parametrize("changes", [
+    {"source_valid": False}, {"policy_hash": "b"*64}, {"provider": "other"},
+    {"retrieved_at": NOW.isoformat()}, {"retrieved_at": "2025-01-01T00:00:00Z"},
+    {"source_as_of": "2099-01-01"}, {"raw_sector": "", "raw_sub_industry": ""},
+    {"source_urls": ["https://other.invalid/path"]}, {"current_macro_theme": "other"},
+])
+def test_unconfirmed_source_hidden(monkeypatch, changes):
+    b, row, _ = lookup(monkeypatch, **changes)
+    result = source.lookup(b, row, LOCAL, {}, NOW)
+    assert not result.sector and not result.industry and result.note
+
+
+@pytest.mark.parametrize("kind", ["absent", "waiting", "wrong_run", "unsafe_ref", "future"])
+def test_invalid_bundle_does_not_read(monkeypatch, kind):
+    b, row, read = lookup(monkeypatch)
+    if kind == "absent":
+        b.sector_review_source = {"status": "absent"}
+    elif kind == "waiting":
+        b.sector_review["markets"]["US"]["status"] = "WAITING_FOR_FRESH_SOURCE"
+    elif kind == "wrong_run":
+        b.man["run_id"] = "other"
+    elif kind == "future":
+        b.sector_review["generated_at"] = (NOW + timedelta(days=1)).isoformat()
+    else:
+        b.sector_review["state_ref"] = "../other"
+    assert not source.lookup(b, row, LOCAL, {}, NOW).sector
+    read.assert_not_called()
+
+
+@pytest.mark.parametrize("raw", [b'{"schema":1,"schema":2}', b'{}', b'x'*8_000_001])
+def test_reject_invalid_object(raw):
+    with pytest.raises(ValueError):
+        source._decode(gzip.compress(raw), hashlib.sha256(raw).hexdigest())
+
+
+def test_bad_hash_and_network_failure_do_not_poison_cache(monkeypatch):
+    b, row, read = lookup(monkeypatch)
+    read.side_effect = [OSError("private"), gzip.compress(b"{}"), read.return_value]
+    cache = {}
+    for _ in range(2):
+        result = source.lookup(b, row, LOCAL, cache, NOW)
+        assert not cache and not result.sector and "private" not in result.note
+    assert source.lookup(b, row, LOCAL, cache, NOW).sector
+
+
+def test_local_and_github_limit_reads_and_hide_tokens(tmp_path, monkeypatch):
+    b, row, data = fixture()
+    ref = b.sector_review["state_ref"]
+    rel = f"history/sector_review/objects/{ref}.json.gz"
+    path = tmp_path / rel
+    path.parent.mkdir(parents=True)
+    path.write_bytes(data)
+    local = dict(LOCAL, dir=str(tmp_path))
+    remote = dict(mode="github", repo="example-owner/example", root="published",
+                  token="synthetic-test-value", branch="main")
+    response = MagicMock()
+    response.raw.read.return_value = data
+    get = Mock(return_value=MagicMock(__enter__=Mock(return_value=response)))
+    monkeypatch.setattr(source.requests, "get", get)
+    cache = {}
+    labels = source.lookup(b, row, local, cache, NOW)
+    assert labels.sector == "Health Care"
+    get.assert_not_called()
+    assert source.lookup(b, row, remote, cache, NOW) == labels
+    assert get.call_args.args[0].endswith("/published/" + rel)
+    assert get.call_args.kwargs["stream"] is True
+    response.raw.read.assert_called_once_with(source.PACKED_LIMIT + 1)
+    assert remote["token"] not in repr(cache)
+    monkeypatch.setattr(source, "PACKED_LIMIT", len(data) - 1)
+    for src in (local, remote):
+        assert not source.lookup(b, row, src, {}, NOW).sector
+
+
+def test_corrected_manifest_refreshes_bundle_and_candidates(tmp_path, monkeypatch):
+    monkeypatch.setenv("SECTOR_SOURCE_DISPLAY_ENABLED", "true")
+    _, man = core_files(tmp_path)
+    src = dict(LOCAL, dir=str(tmp_path))
+    for ticker in ("OLD", "NEW"):
+        raw = pd.DataFrame([dict(stock_record(), ticker=ticker)]).to_csv(index=False).encode()
+        (tmp_path / "latest/candidates.csv").write_bytes(raw)
+        man["files"]["candidates.csv"]["sha256"] = hashlib.sha256(raw).hexdigest()
+        b, errors = app.load_bundle_cached(str(tmp_path), man["run_id"], src, man)
+        assert not errors and not b.core_errors
+        assert app.prepare_candidates(b).ticker.tolist() == [ticker]
+
+
+def test_source_does_not_modify_candidate_values_order_or_exports(monkeypatch):
+    b, row, read = lookup(monkeypatch)
+    records = [dict(stock_record(), **row, sector_power=65., is_actionable=True, selected=True),
+               dict(stock_record(), ticker="NEXT", selected=False, sector_power=52.)]
+    b = app.Bundle(man=b.man, summ={}, cand=pd.DataFrame(records),
+                   sector_review=b.sector_review, sector_review_source=b.sector_review_source)
+    original = b.cand.to_csv(index=False)
+    monkeypatch.setenv("SECTOR_SOURCE_DISPLAY_ENABLED", "false")
+    before = app.prepare_candidates(b)
+    monkeypatch.setenv("SECTOR_SOURCE_DISPLAY_ENABLED", "true")
+    after = app.prepare_candidates(b)
+    read.assert_not_called()
+    assert source.lookup(b, after.iloc[0], LOCAL, {}, NOW).sector
+    pd.testing.assert_frame_equal(before, after)
+    assert b.cand.to_csv(index=False) == original
+
+
+def test_subindustry_without_sector_and_mixed_providers(monkeypatch):
+    urls = sorted([URL, "https://en.wikipedia.org/wiki/Nasdaq-100"])
+    b, row, _ = lookup(monkeypatch, source_urls=urls, provider="|".join(urls), raw_sector="")
+    labels = source.lookup(b, row, LOCAL, {}, NOW)
+    assert not labels.sector and labels.industry and "복수 원천" in labels.note
+
+
+@pytest.mark.parametrize("available", [0, 1])
+def test_grid_only_reads_on_selection(monkeypatch, available):
+    now = datetime.now(timezone.utc)
+    b, row, data = fixture(ticker="T000", now=now)
+    read = Mock(return_value=data)
+    monkeypatch.setattr(source, "_read", read)
+    monkeypatch.setenv("DATA_DIR", "synthetic")
+    monkeypatch.delenv("SECTOR_SOURCE_DISPLAY_ENABLED", raising=False)
+    script = grid_script(1, available).replace("f=app.filter", f"""
+b.man={b.man!r}
+b.sector_review={b.sector_review!r}
+b.sector_review_source={b.sector_review_source!r}
+b.cand['macro_theme']='Theme'
+f=app.filter""")
+    at = AppTest.from_string(script, default_timeout=30).run()
+    if available:
+        at.button(key="grid_detail_btn_US_T000_0").click().run()
+    else:
+        at.selectbox(key="grid_missing_pick").set_value("US:T000").run()
+    key = "grid_detail_mode_US:T000"
+    assert not at.exception and "업종 근거" not in at.radio(key=key).options
+    monkeypatch.setenv("SECTOR_SOURCE_DISPLAY_ENABLED", "true")
+    at.run()
+    assert at.radio(key=key).value == "7대 추세·배분"
+    read.assert_not_called()
+    at.radio(key=key).set_value("업종 근거").run()
+    assert not at.exception and any("Life Sciences" in v.value for v in at.text)
+    at.run()
+    assert read.call_count == 1
+    monkeypatch.setenv("SECTOR_SOURCE_DISPLAY_ENABLED", "false")
+    at.run()
+    assert not at.exception and "업종 근거" not in at.radio(key=key).options
+    assert not any("Life Sciences" in v.value for v in at.text)
