@@ -7,6 +7,9 @@ CLI 기본값은 OFF다. 합성 시험만 허용한다. 운영 자료 수집과 
 
 - 시장과 거래일별로 전체 이력이 있는 읽기 전용 Git 복사본과 저장소 밖의 전용 비공개 루트를 사용한다.
   입력 원문, 백업, 검토 증빙은 Git이나 앱에 올리지 않는다.
+  --repo에 하위 폴더를 지정해도 Git 최상위 경로를 기준으로 검사한다. 별도 저장소, bare 저장소,
+  Git 관리 폴더 안의 증거 및 복원 경로도 거부한다. 잠금 전에 경로를 검사하므로 실행 중 다른 사용자가
+  경로를 교체할 수 없는 전용 디렉터리를 사용한다.
 - 신뢰하는 수신기가 main의 push를 인증하고 사건을 분류해야 한다. JSON 필드는 id(문자열), kind,
   timestamp(게시 시각), before와 after(전체 커밋 SHA), ref(refs/heads/main), activity_type(push)다.
   최초 publish 뒤 correct와 withdraw는 직전 유효판, republish는 철회된 판의 source_commit을 덧붙인다.

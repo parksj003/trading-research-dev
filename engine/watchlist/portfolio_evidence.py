@@ -126,12 +126,39 @@ def _index(records):
 
 
 def _separate(root, repo):
-    left, right = root.resolve(), repo.resolve()
+    # Git accepts a subdirectory as -C. Use the worktree root for both
+    # isolation and path-limited history queries.
+    result = subprocess.run(["git", "-C", repo, "rev-parse", "--show-toplevel"],
+                            capture_output=True, check=True)
+    top = os.fsdecode(result.stdout.removesuffix(b"\n"))
+    _require(Path(top).is_absolute(), "UNKNOWN_REPOSITORY")
+    left, right = root.resolve(), Path(top).resolve(strict=True)
+    _require(repo.resolve(strict=True).is_relative_to(right), "UNKNOWN_REPOSITORY")
     _require(not left.is_relative_to(right) and not right.is_relative_to(left), "ROOT_OVERLAP")
+    return right
+
+
+def _outside_git(destination):
+    # Check all ancestors, including missing directories and both sides of
+    # aliases. A .git file can identify a linked worktree or submodule.
+    for leaf in {destination.absolute(), destination.resolve()}:
+        for folder in (leaf, *leaf.parents):
+            _require(folder.name.lower() != ".git", "ROOT_OVERLAP")
+            try:
+                (folder / ".git").lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                raise ValueError("ROOT_OVERLAP")
+            # Bare repositories and separate Git metadata lack a .git entry.
+            if (folder / "HEAD").is_file():
+                _require(not any((folder / name).exists()
+                                 for name in ("objects", "refs", "commondir")), "ROOT_OVERLAP")
 
 
 def _directory(root, key):
     path = root / key
+    _outside_git(path / "events")
     for item in (root, path.parent, path, path / "events", path / "review.json", path / ".writer.lock"):
         _require(not item.is_symlink(), "ARCHIVE_SYMLINK")
     return path
@@ -139,7 +166,7 @@ def _directory(root, key):
 
 def observe(root, repo, market, session, event, settings=None):
     """One externally supplied, authenticated main activity. Pin all reads to its SHA."""
-    _separate(root, repo)
+    repo = _separate(root, repo)
     key = _scope(market, session)
     _validate_event(event)
     directory = _directory(root, key)
@@ -218,7 +245,7 @@ def _settings(proof, commit, manifest, verified_at):
 
 def review(root, repo, market, session, attestation):
     """Require independent coverage and settings attestations. Never infer completeness."""
-    _separate(root, repo)
+    repo = _separate(root, repo)
     key = _scope(market, session)
     directory = _directory(root, key)
     _, cutoff = cohort.session_details(market, session)

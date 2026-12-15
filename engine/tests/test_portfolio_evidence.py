@@ -161,6 +161,58 @@ def test_invalid_push(base, tmp_path, monkeypatch, field, value):
     assert not list(tmp_path.rglob("*.json"))
 
 
+@pytest.mark.parametrize("command", ["observe", "review"])
+@pytest.mark.parametrize("location", ["sibling", "other", "bare", "marker", "events", "alias"])
+def test_archive_boundary(tmp_path, base, monkeypatch, command, location):
+    repo = copytree(base[0], tmp_path / "source")
+    sub = repo / "nested"
+    sub.mkdir()
+    other = tmp_path / "other"
+    other.mkdir()
+    root = other / "absent" / "archive"
+    if location == "sibling":
+        root = repo / "private"
+    elif location == "marker":
+        (other / ".git").write_text("gitdir: missing")
+    elif location == "events":
+        events = root / ev.FORMAT / SCOPE / "events"
+        events.mkdir(parents=True)
+        git(events, "init", "-q")
+    elif location == "alias":
+        alias = tmp_path / "alias"
+        try:
+            alias.symlink_to(repo, target_is_directory=True)
+        except OSError:
+            if ev.os.name != "nt":
+                raise
+            ev.subprocess.run(["cmd", "/c", "mklink", "/J", str(alias), str(repo)], check=True)
+        root = alias / "private"
+    else:
+        git(other, "init", "-q", *(["--bare"] if location == "bare" else []))
+    clock(monkeypatch, OBSERVED)
+    monkeypatch.setenv("PORTFOLIO_EVIDENCE_ENABLED", "true")
+    payload = tmp_path / "input.json"
+    payload.write_bytes(core.encode(base[1] if command == "observe" else {}))
+    before = files(tmp_path)
+    with pytest.raises(ValueError, match="ROOT_OVERLAP"):
+        ev.main([command, "--root", str(root), "--repo", str(sub), "--input", str(payload),
+                 "--market", "US", "--session", DAY])
+    assert files(tmp_path) == before
+    assert location == "events" or not root.exists()
+
+
+def test_restored_review_rejects_git_before_lock(observed, tmp_path):
+    root, repo, proof = observed
+    ev.review(root, repo, "US", DAY, proof)
+    digest = ev.verify(root, "US", DAY, None)
+    restored = copytree(root, tmp_path / "restore")
+    (restored / SCOPE / ".writer.lock").unlink()
+    git(restored, "init", "-q")
+    with pytest.raises(ValueError, match="ROOT_OVERLAP"):
+        ev.reviewed_input(restored, "US", DAY, digest)
+    assert not (restored / SCOPE / ".writer.lock").exists()
+
+
 def test_conflict_and_overlap(base, observed):
     root, repo, _ = observed
     before = files(root)
