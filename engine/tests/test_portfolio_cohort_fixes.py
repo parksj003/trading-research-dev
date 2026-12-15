@@ -7,7 +7,7 @@ from shutil import copytree
 import pandas as pd
 import pytest
 
-from test_portfolio_cohorts import DAY, LATE, READY, bars, candidate, freeze, pinned_repo
+from test_portfolio_cohorts import DAY, LATE, READY, bars, candidate, evidence, event, freeze, pinned_repo, snapshot
 from watchlist import portfolio_cohorts as cohort
 from watchlist import portfolio_cohort_store as store
 from watchlist import trend_watchlist as engine
@@ -32,7 +32,7 @@ def test_kr_old_special_session_is_rejected():
     plan.update(market="KR", session="2026-11-18", entry_session="2026-11-19",
                 cutoff="2026-11-19T00:59:00Z")
     dates = cohort.core.calendar("KR").sessions_in_range("2026-11-18", "2026-12-08")
-    prices = bars(freeze()).iloc[:len(dates)].copy()
+    prices = bars(plan).iloc[:len(dates)].copy()
     prices.index = dates
     prices["_base_price_basis"] = cohort.PRICE_BASIS["KR"]
     prices["_session_finality_version"] = 1
@@ -176,6 +176,144 @@ def five_day_study(tmp_path_factory, captured_study):
 
 def json_snapshot(root):
     return {path.relative_to(root): path.read_bytes() for path in root.rglob("*.json")}
+
+
+@pytest.mark.parametrize("market", ["KR", "US"])
+@pytest.mark.parametrize("condition", ["confirmed", "absent", "missing", "invalid", "boolean", "overflow", "split",
+                                       "halt-and-split", "unrecognized-source", "no-attestation"])
+def test_split_evidence_is_explicit_for_each_market(market, condition):
+    selected = candidate(0)
+    if market == "KR":
+        selected.update(market="KR", sub_market="KOSPI", ticker="000001")
+    published = snapshot([selected])
+    if market == "KR":
+        published.update(regimes=dict.fromkeys(cohort.core.TRACKS[market], {"regime": "CAUTION"}),
+                         ok=dict.fromkeys(cohort.core.TRACKS[market], True),
+                         published_limits={"exposure_cap": 50, "risk_cap": 5})
+    plan = cohort.freeze(dict(evidence(), market=market), [event()], lambda *_: published, READY)
+    assert plan["status"] == "ready"
+    prices = bars(plan)
+    field = "_split_ratio" if market == "KR" else "Stock Splits"
+    start = plan["entry_session"]
+    if condition == "absent":
+        alternate = "Stock Splits" if market == "KR" else "_split_ratio"
+        prices = prices.rename(columns={field: alternate})
+    if condition in {"missing", "invalid", "boolean", "overflow", "split", "halt-and-split"}:
+        prices[field] = prices[field].astype(object)
+        prices.loc[start, field] = {"missing": None, "invalid": "n/a", "boolean": False, "overflow": 10**400,
+                                    "split": 2.0, "halt-and-split": 0.5}[condition]
+    if condition == "halt-and-split":
+        prices.loc[start, ["IsHalt", "Open", "_raw_open_valid"]] = [True, float("nan"), False]
+        prices["_halt_verified"] = prices["IsHalt"]
+        prices["_halt_evidence"] = "synthetic reviewed exchange notice"
+    if condition == "unrecognized-source":
+        prices.loc[start, "_split_source"] = "inferred from adjusted prices"
+    if condition == "no-attestation":
+        prices.loc[start, "_split_evidence"] = " "
+    rows = cohort.evaluate(plan, lambda *_: prices, LATE)
+    if condition == "confirmed":
+        assert all(row["status"] == "complete" and row["return_pct"] is not None for row in rows)
+    else:
+        assert all(row["status"] == "withheld" and row["return_pct"] is None for row in rows)
+    if condition == "halt-and-split":
+        assert all(row["reasons"] == ["HALT_PRICE_BASIS_UNVERIFIED"] for row in rows)
+
+
+@pytest.mark.parametrize("changed", ["signal-attestation", "holding-attestation", "holding-overflow"])
+def test_revised_split_attestation_invalidates_every_horizon(tmp_path, five_day_study, changed):
+    original, plan, prices = five_day_study
+    restored = copytree(original, tmp_path / "restored")
+    prices = prices.copy()
+    day = DAY if changed == "signal-attestation" else cohort.core.offset("US", plan["entry_session"], 2)
+    if changed == "holding-overflow":
+        prices["Stock Splits"] = prices["Stock Splits"].astype(object)
+        prices.loc[day, "Stock Splits"] = 10**400
+    else:
+        prices.loc[day, "_split_evidence"] = cohort.identity({"replacement": "reviewed split evidence"})
+    preceding = json_snapshot(restored)
+    rows = store.evaluate(restored, "US", DAY, lambda *_: prices, LATE)
+    assert {(r["status"], r["return_pct"], tuple(r["reasons"])) for r in rows} == {
+        ("withheld", None, ("VALIDATED_PRICE_PATH_CHANGED",)),
+    }
+    for path, data in preceding.items():
+        if path.parts[0] in {"inputs", "evaluations"} or path.name == "contract.json":
+            assert (restored / path).read_bytes() == data
+
+
+def test_kr_reviewed_coverage_guards_new_year_boundaries():
+    for day in ("2027-01-01", "2027-01-04"):
+        with pytest.raises(ValueError, match="CALENDAR_REVIEW_EXPIRED"):
+            session_time("KR", day, "open")
+    with pytest.raises(ValueError, match="CALENDAR_REVIEW_EXPIRED"):
+        cohort.session_details("KR", "2026-12-30")
+
+    for signal, expected_complete in (("2026-12-10", {5, 10}), ("2026-12-29", set())):
+        entry, cutoff = cohort.session_details("KR", signal)
+        plan = dict(freeze([]), market="KR", session=signal, entry_session=entry, cutoff=cutoff.isoformat())
+        rows = cohort.evaluate(plan, lambda *_: pytest.fail("read prices"), "2027-01-15T23:00:00Z")
+        assert {row["horizon"] for row in rows} == {5, 10, 20}
+        for row in rows:
+            if row["horizon"] in expected_complete:
+                assert (row["status"], row["reasons"]) == ("no_candidate", [])
+            else:
+                assert (row["status"], row["reasons"], row["return_pct"]) == (
+                    "withheld", ["CALENDAR_REVIEW_EXPIRED"], None,
+                )
+
+
+def test_summary_limit_keeps_all_saved_files(tmp_path, five_day_study, monkeypatch):
+    original, _, prices = five_day_study
+    root = copytree(original, tmp_path / "study")
+    before = json_snapshot(root)
+    evaluate = cohort.evaluate
+
+    def oversized_rows(*args):
+        rows = evaluate(*args)
+        rows[0]["reasons"] = ["x" * store.MAX_SUMMARY_BYTES]
+        return rows
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cohort, "evaluate", oversized_rows)
+        with pytest.raises(ValueError, match="RESEARCH_SUMMARY_LIMIT"):
+            store.evaluate(root, "US", DAY, lambda *_: prices, LATE)
+    assert json_snapshot(root) == before
+
+    repo = tmp_path / "git"
+    publication = pinned_repo(repo)
+    new_input = dict(publication, market="KR", complete=False, events=[])
+    size = (root / "summary.json").stat().st_size
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "MAX_SUMMARY_BYTES", size)
+        with pytest.raises(ValueError, match="RESEARCH_SUMMARY_LIMIT"):
+            store.capture(root, repo, new_input, READY)
+    assert json_snapshot(root) == before
+
+    rows = store.evaluate(root, "US", DAY, lambda *_: prices, LATE)
+    assert all(row["status"] == "complete" for row in rows)
+
+
+def test_restored_backup_remains_consistent_after_contract_change(tmp_path, five_day_study, monkeypatch):
+    original, _, prices = five_day_study
+    restored = copytree(original, tmp_path / "restored")
+    before = json_snapshot(original)
+    assert json_snapshot(restored) == before
+    assert (restored / "summary.json").read_bytes() == (restored / "recovery-summary.json").read_bytes()
+    assert (restored / "previous-summary.json").read_bytes() != (restored / "summary.json").read_bytes()
+
+    repo = tmp_path / "git"
+    publication = pinned_repo(repo)
+    revised = dict(cohort.contract(), proof="synthetic changed contract")
+    with monkeypatch.context() as patch:
+        patch.setattr(cohort, "contract", lambda: revised)
+        with pytest.raises(ValueError, match="RESEARCH_CONTRACT_CHANGED"):
+            store.evaluate(restored, "US", DAY, lambda *_: pytest.fail("read prices"), LATE)
+        with pytest.raises(ValueError, match="RESEARCH_CONTRACT_CHANGED"):
+            store.capture(restored, repo, publication, READY)
+        assert store.capture(tmp_path / "revised", repo, publication, READY) == "ready"
+
+    assert json_snapshot(restored) == before
+    assert all(row["status"] == "complete" for row in store.evaluate(restored, "US", DAY, lambda *_: prices, LATE))
+    assert json_snapshot(original) == before
 
 
 @pytest.mark.parametrize(("stale_file", "corrected"), [

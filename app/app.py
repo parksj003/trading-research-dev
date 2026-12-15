@@ -3498,11 +3498,12 @@ def render_validation_group_comparison(done: pd.DataFrame, h_regime: pd.DataFram
         st.caption("집단별 10일 평가 적격 수를 기준으로 판단합니다. 발생월은 신호 코호트이며 계좌의 월간 수익률이 아닙니다.")
 
 
-def tab_validation(b: Bundle, read_cohorts=None) -> None:
-    if read_cohorts is not None and st.checkbox("일별 포트폴리오 비교", key="portfolio_cohort_view"):
+def tab_validation(b: Bundle) -> None:
+    if (_secret("PORTFOLIO_COHORTS_ENABLED", "false").strip().lower() == "true"
+            and st.checkbox("일별 포트폴리오 비교", key="portfolio_cohort_view")):
         from portfolio_cohorts_view import render
-        render(read_cohorts)
-        return
+        if render():
+            return
     st.subheader("🧪 실전 검증 · 적격성 → 성과 → 위험")
     st.warning(
         "이 화면은 참고용 모의 추적이며 공식 전략 성과가 아닙니다. "
@@ -3825,9 +3826,6 @@ def main() -> None:
     if selected_page == "🧪 4. 실전 검증":
         run_id = str(man.get("run_id", ""))
         b.exit_experiments,b.exit_experiment_source=load_exit_publication(src_key,run_id,lambda rel:_read_raw(src,rel))
-        if _secret("PORTFOLIO_COHORTS_ENABLED", "false").lower() == "true":
-            tab_validation(b, lambda rel: fetch_file(src_key, run_id, rel, src))
-            return
     page_map[selected_page](b)
 
 

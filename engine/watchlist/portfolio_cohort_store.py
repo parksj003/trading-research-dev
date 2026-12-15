@@ -18,6 +18,8 @@ ROOT = Path("portfolio_cohorts/v1")
 MAX_SUMMARY_BYTES = 4_000_000
 COMPLETE = {"complete", "unfilled", "no_candidate"}
 RECOVERY_SUMMARY = "recovery-summary.json"
+COMMITTED_SUMMARY = "committed-summary.json"
+PREVIOUS_SUMMARY = "previous-summary.json"
 
 
 def approved_snapshot(repo, event, market):
@@ -120,49 +122,57 @@ def checked_summary(raw, contract_hash):
     if len(raw) > MAX_SUMMARY_BYTES:
         raise ValueError("RESEARCH_SUMMARY_LIMIT")
     envelope = json.loads(raw)
-    body = envelope["body"]
-    if body.get("contract_hash") != contract_hash or cohort.identity(body) != envelope["sha256"]:
+    body = envelope.get("body") if isinstance(envelope, dict) else None
+    if (not isinstance(body, dict) or body.get("version") != "v1"
+            or body.get("model") != "conditional_open" or not isinstance(body.get("cohorts"), dict)
+            or body.get("contract_hash") != contract_hash or cohort.identity(body) != envelope.get("sha256")):
         raise ValueError("RESEARCH_SUMMARY_INTEGRITY")
     return body
 
 
 def load_summary(root, contract_hash):
-    path = root / "summary.json"
-    recovery = root / RECOVERY_SUMMARY
-    if not path.is_file():
-        if (recovery.exists() or (root / "previous-summary.json").exists()
+    """Select a verified commit and check every available summary without writing."""
+    committed = root / COMMITTED_SUMMARY
+    mirrors = (root / "summary.json", root / RECOVERY_SUMMARY)
+    previous = root / PREVIOUS_SUMMARY
+    if not committed.is_file():
+        if (any(path.exists() for path in (*mirrors, previous, committed))
                 or any((root / "inputs").rglob("*.json"))
-                or any((root / "evaluations").glob("*.json"))):
+                or any((root / "evaluations").glob("*.json"))
+                or any((root / "late-evidence").rglob("*.json"))):
             raise ValueError("RESEARCH_SUMMARY_RECOVERY_REQUIRED")
-        return {"version": "v1", "model": "conditional_open", "contract_hash": contract_hash, "cohorts": {}}
-    if not recovery.is_file():
-        raise ValueError("RESEARCH_SUMMARY_RECOVERY_REQUIRED")
-    raw = path.read_bytes()
-    primary = checked_summary(raw, contract_hash)
-    recovery_raw = recovery.read_bytes()
-    if raw == recovery_raw:
-        return primary
+        summary = {"version": "v1", "model": "conditional_open", "contract_hash": contract_hash, "cohorts": {}}
+        return summary, summary_bytes(summary)
 
-    backup = checked_summary(recovery_raw, contract_hash)
-    if advances_summary(root, primary, backup):
-        core._atomic_write(path, recovery_raw)
-        return backup
-    if advances_summary(root, backup, primary):
-        core._atomic_write(recovery, raw)
-        return primary
-    raise ValueError("RESEARCH_SUMMARY_RECOVERY_REQUIRED")
+    raw = committed.read_bytes()
+    summary = checked_summary(raw, contract_hash)
+    for path in (*mirrors, previous):
+        if not path.is_file():
+            if path.exists() or (path in mirrors and summary["cohorts"]):
+                raise ValueError("RESEARCH_SUMMARY_RECOVERY_REQUIRED")
+            continue
+        copy_raw = path.read_bytes()
+        if copy_raw == raw:
+            continue
+        copy = checked_summary(copy_raw, contract_hash)
+        if copy != summary and not advances_summary(root, copy, summary):
+            raise ValueError("RESEARCH_SUMMARY_RECOVERY_REQUIRED")
+    return summary, raw
 
 
-def promote(root, summary):
-    path = root / "summary.json"
-    data = summary_bytes(summary)
-    if path.exists():
-        old = path.read_bytes()
-        if old == data:
-            return
-        core._atomic_write(root / "previous-summary.json", old)
-    core._atomic_write(root / RECOVERY_SUMMARY, data)
-    core._atomic_write(path, data)
+def replace_summary(path, data):
+    if not path.exists() or path.read_bytes() != data:
+        core._atomic_write(path, data)
+
+
+def promote(root, summary, committed_raw, data):
+    if data != committed_raw:
+        if summary["cohorts"]:
+            replace_summary(root / PREVIOUS_SUMMARY, committed_raw)
+        # The witness is the commit point. Both public-facing copies follow it.
+        core._atomic_write(root / COMMITTED_SUMMARY, data)
+    replace_summary(root / RECOVERY_SUMMARY, data)
+    replace_summary(root / "summary.json", data)
 
 
 def safe_key(market, session):
@@ -232,7 +242,7 @@ def advances_summary(root, older, newer):
     return True
 
 
-def save_evaluation(root, summary, plan, rows, evaluated_at):
+def prepare_evaluation(root, summary, plan, rows, evaluated_at):
     key = safe_key(plan["market"], plan["session"])
     previous = summary["cohorts"].get(key)
     evaluated_at = stamp(evaluated_at).isoformat()
@@ -246,14 +256,19 @@ def save_evaluation(root, summary, plan, rows, evaluated_at):
     revision_hash = cohort.identity(revision)
     if previous and previous["evaluated_at"] == evaluated_at and previous["evaluation_hash"] != revision_hash:
         raise ValueError("EVALUATION_TIME_CONFLICT")
-    write_once(root / "evaluations" / (revision_hash + ".json"), revision)
-    summary["cohorts"][key] = dict(
+    entry = dict(
         market=plan["market"], session=plan["session"], evaluated_at=evaluated_at,
         input_hash=plan_hash, evaluation_hash=revision_hash,
         ineligible_selected=plan.get("ineligible_selected"),
         rows=[{k: v for k, v in row.items() if k != "trades"} for row in rows],
     )
-    promote(root, summary)
+    updated = dict(summary, cohorts={**summary["cohorts"], key: entry})
+    return revision_hash, revision, summary_bytes(updated)
+
+
+def save_evaluation(root, summary, committed_raw, revision_hash, revision, data):
+    write_once(root / "evaluations" / (revision_hash + ".json"), revision)
+    promote(root, summary, committed_raw, data)
 
 
 def preserve_late_evidence(root, key, events, cutoff, observed_through):
@@ -272,26 +287,54 @@ def capture(root, repo, evidence, now):
         raise ValueError("OBSERVATION_AFTER_CURRENT_TIME")
     with locked(root):
         contract = cohort.contract()
-        write_once(root / "contract.json", contract)
-        summary = load_summary(root, cohort.identity(contract))
+        contract_hash = cohort.identity(contract)
+        contract_path = root / "contract.json"
+        prior_contract = contract_path.is_file()
+        if prior_contract and core.digest(contract_path.read_bytes()) != contract_hash:
+            raise ValueError("RESEARCH_CONTRACT_CHANGED")
+        if not prior_contract and any((root / name).exists() for name in (
+            COMMITTED_SUMMARY, "summary.json", RECOVERY_SUMMARY, PREVIOUS_SUMMARY,
+        )):
+            raise ValueError("RESEARCH_CONTRACT_MISSING")
+        summary, committed_raw = load_summary(root, contract_hash)
         path = root / "inputs" / (key + ".json")
-        if path.exists():
-            original = json.loads(path.read_bytes())
-            verify_input(original, summary["contract_hash"])
-            plan = original["plan"]
-        else:
+        committed_input = summary["cohorts"].get(key)
+        new_input = not path.exists()
+        if new_input:
+            if committed_input is not None:
+                raise ValueError("RESEARCH_INPUT_INTEGRITY")
             plan = cohort.freeze(evidence, events, lambda e, m: approved_snapshot(repo, e, m), now)
-            write_once(path, dict(plan=plan, sha256=cohort.identity(plan), contract_hash=summary["contract_hash"]))
-        preserve_late_evidence(root, key, events, stamp(plan["cutoff"]), observed_through)
+        else:
+            original = json.loads(path.read_bytes())
+            verify_input(original, contract_hash, committed_input)
+            plan = original["plan"]
+            if safe_key(plan["market"], plan["session"]) != key:
+                raise ValueError("RESEARCH_INPUT_IDENTITY")
+        prepared = None
         if key not in summary["cohorts"]:
             # Capture never reads prices, including when freezing a verified historical edition.
             rows = cohort.pending_rows(plan)
-            save_evaluation(root, summary, plan, rows, plan["cutoff"])
+            prepared = prepare_evaluation(root, summary, plan, rows, plan["cutoff"])
+        if not prior_contract:
+            write_once(contract_path, contract)
+        if not summary["cohorts"]:
+            # Initialize the empty commit and mirrors before staging the first input.
+            # Any missing mirror is recoverable only while this empty witness remains.
+            replace_summary(root / COMMITTED_SUMMARY, committed_raw)
+            promote(root, summary, committed_raw, committed_raw)
+        if new_input:
+            write_once(path, dict(plan=plan, sha256=cohort.identity(plan), contract_hash=contract_hash))
+        preserve_late_evidence(root, key, events, stamp(plan["cutoff"]), observed_through)
+        if prepared is not None:
+            save_evaluation(root, summary, committed_raw, *prepared)
+        else:
+            promote(root, summary, committed_raw, committed_raw)
         return plan["status"]
 
 
-def verify_input(original, contract_hash):
-    if original["contract_hash"] != contract_hash or original["sha256"] != cohort.identity(original["plan"]):
+def verify_input(original, contract_hash, committed_input):
+    if (original["contract_hash"] != contract_hash or original["sha256"] != cohort.identity(original["plan"])
+            or (committed_input is not None and original["sha256"] != committed_input["input_hash"])):
         raise ValueError("RESEARCH_INPUT_INTEGRITY")
 
 
@@ -301,15 +344,21 @@ def evaluate(root, market, session, load_prices, now):
         contract_hash = cohort.identity(cohort.contract())
         if core.digest((root / "contract.json").read_bytes()) != contract_hash:
             raise ValueError("RESEARCH_CONTRACT_CHANGED")
-        summary = load_summary(root, contract_hash)
-        original = json.loads((root / "inputs" / (key + ".json")).read_bytes())
-        verify_input(original, contract_hash)
+        summary, committed_raw = load_summary(root, contract_hash)
+        committed_input = summary["cohorts"].get(key)
+        if committed_input is None:
+            raise ValueError("RESEARCH_SUMMARY_RECOVERY_REQUIRED")
+        path = root / "inputs" / (key + ".json")
+        if not path.is_file():
+            raise ValueError("RESEARCH_INPUT_INTEGRITY")
+        original = json.loads(path.read_bytes())
+        verify_input(original, contract_hash, committed_input)
         plan = original["plan"]
         if safe_key(plan["market"], plan["session"]) != key:
             raise ValueError("RESEARCH_INPUT_IDENTITY")
-        old = previous_revision(root, summary["cohorts"].get(key))
+        old = previous_revision(root, committed_input)
         rows = cohort.evaluate(plan, load_prices, now, price_seals(old))
-        save_evaluation(root, summary, plan, rows, now)
+        save_evaluation(root, summary, committed_raw, *prepare_evaluation(root, summary, plan, rows, now))
         return rows
 
 

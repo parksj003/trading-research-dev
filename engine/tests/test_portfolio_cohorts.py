@@ -3,6 +3,7 @@ import copy
 import csv
 from pathlib import Path
 import subprocess
+from types import SimpleNamespace
 
 import pandas as pd
 import pytest
@@ -51,10 +52,18 @@ def freeze(rows=None):
 
 
 def bars(plan):
-    days = core.calendar(plan["market"]).sessions_in_range(DAY, "2026-12-08")
+    market = plan["market"]
+    days = core.calendar(market).sessions_in_range(DAY, "2026-12-08")
     h = pd.DataFrame(dict(Open=100.0, High=112.0, Low=99.0, Close=110.0,
                           _raw_open_valid=True, _raw_ohlc_valid=True, _session_confirmed=True, _session_finality_version=3,
-                          _base_price_basis=cohort.PRICE_BASIS["US"], IsHalt=False), index=days)
+                          _base_price_basis=cohort.PRICE_BASIS[market], IsHalt=False,
+                          _split_evidence=cohort.identity({"fixture": "reviewed split coverage"})), index=days)
+    if market == "US":
+        h["Stock Splits"] = 0.0
+        h["_split_source"] = "yfinance:actions=True"
+    else:
+        h["_split_ratio"] = 0.0
+        h["_split_source"] = "krx:corporate_actions"
     h.loc[DAY, "Close"] = 100
     return h
 
@@ -178,6 +187,7 @@ def git(repo, *args):
 def pinned_repo(repo):
     repo.mkdir()
     git(repo, "init", "-q")
+    git(repo, "config", "core.autocrlf", "false")
     commit = ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm")
     git(repo, *commit, "parent", "--allow-empty")
     parent = git(repo, "rev-parse", "HEAD")
@@ -210,6 +220,46 @@ def pinned_repo(repo):
     return dict(evidence(head), events=[dict(kind="publish", available_at=meta["available_at"],
                 receipt=dict(after=head, before=parent, ref="refs/heads/main", activity_type="push",
                              timestamp=meta["available_at"]))])
+
+
+@pytest.mark.parametrize("setting", [None, "false"])
+def test_both_cli_commands_are_off_before_any_research_io(tmp_path, monkeypatch, setting):
+    if setting is None:
+        monkeypatch.delenv("PORTFOLIO_COHORTS_ENABLED", raising=False)
+    else:
+        monkeypatch.setenv("PORTFOLIO_COHORTS_ENABLED", setting)
+    with monkeypatch.context() as patch:
+        for name in ("capture", "evaluate", "cached_prices"):
+            patch.setattr(store, name, lambda *_: pytest.fail("research I/O while OFF"))
+        patch.setattr(Path, "read_bytes", lambda *_: pytest.fail("input read while OFF"))
+        store.main(["capture", "--repo", "unavailable", "--evidence", "unavailable",
+                    "--output-root", str(tmp_path)])
+        store.main(["evaluate", "--market", "US", "--session", DAY, "--data", "unavailable",
+                    "--output-root", str(tmp_path)])
+    assert not list(tmp_path.iterdir())
+
+
+def test_enabled_cli_captures_and_reads_private_cache(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    receipt = tmp_path / "receipt.json"
+    receipt.write_bytes(core.encode(pinned_repo(repo)))
+    data = tmp_path / "private-prices"
+    cache = data / "us_history_cache"
+    cache.mkdir(parents=True)
+    prices = bars(freeze())
+    for ticker in ("SYN00", "SYN01"):
+        prices.to_pickle(cache / f"{ticker}.pkl")
+    output = tmp_path / "private-output"
+    monkeypatch.setenv("PORTFOLIO_COHORTS_ENABLED", "true")
+    monkeypatch.setattr(store, "datetime", SimpleNamespace(now=lambda _: pd.Timestamp(LATE)))
+    store.main(["capture", "--repo", str(repo), "--evidence", str(receipt), "--output-root", str(output)])
+    store.main(["evaluate", "--market", "US", "--session", DAY, "--data", str(data),
+                "--output-root", str(output)])
+    root = output / store.ROOT
+    summary = store.checked_summary((root / "summary.json").read_bytes(), cohort.identity(cohort.contract()))
+    rows = summary["cohorts"][f"US/{DAY}"]["rows"]
+    assert len(rows) == 6 and all(row["status"] == "complete" for row in rows)
+    assert all("trades" not in row for row in rows)
 
 
 def test_off_and_on_preserve_official_artifacts_pinned_capture_and_atomicity(tmp_path, monkeypatch):
@@ -268,6 +318,7 @@ def test_off_and_on_preserve_official_artifacts_pinned_capture_and_atomicity(tmp
     assert invalidated[0]["reasons"] == ["VALIDATED_PRICE_PATH_CHANGED"]
     assert invalidated[0]["return_pct"] is None
     assert (root / "previous-summary.json").read_bytes() == last_good
+    assert all(Path(path).read_bytes() == raw for path, raw in original.items())
 
 
 def test_real_official_publisher_outputs_are_byte_identical_off_and_on(tmp_path, monkeypatch):
@@ -283,7 +334,9 @@ def test_real_official_publisher_outputs_are_byte_identical_off_and_on(tmp_path,
     candidate = {p.relative_to(on): p.read_bytes() for p in on.rglob("*") if p.is_file()}
     assert reference == candidate
     assert Path("latest/watchlist.csv") in reference
+    assert Path("history/signals.csv") in reference
     assert Path("history/signal_outcomes.csv") in reference
+    assert Path("analysis/latest.md") in reference
     assert not (on / store.ROOT).exists()
 
 
@@ -296,7 +349,7 @@ def test_same_core_date_kr_and_us_are_separate_virtual_pools():
     kr = cohort.freeze(dict(evidence(), market="KR"), [event()], lambda *_: kr_snapshot, READY)
     assert kr["status"] == "ready"
     assert kr["cutoff"] != us["cutoff"]
-    prices = bars(kr).assign(_base_price_basis=cohort.PRICE_BASIS["KR"])
+    prices = bars(kr)
     kr_result = cohort.evaluate(kr, lambda m, _: prices if m == "KR" else pytest.fail(m), LATE)
     assert all(r["status"] == "complete" for r in kr_result)
     assert all(r["filled"]["cash_pct"] > 0 for r in kr_result)
