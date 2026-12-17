@@ -51,7 +51,9 @@ def fixture(market="US", ticker="BRK.B", now=NOW, **changes):
         "bytes": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}})
     doc, status = load_sector_review(payload, man)
     assert status["status"] == "ready"
-    return SimpleNamespace(man=man, sector_review=doc, sector_review_source=status), row, gzip.compress(raw)
+    bundle = SimpleNamespace(man=man, sector_review=doc, sector_review_source=status,
+                             cand=pd.DataFrame([row]))
+    return bundle, row, gzip.compress(raw)
 
 
 def lookup(monkeypatch, **changes):
@@ -70,7 +72,8 @@ def test_verified_cache_rechecks_identity_expiry_and_corrected_publication(monke
     assert "수집일" in result.note
     assert not source.lookup(b, dict(row, name="Other"), LOCAL, cache, NOW).sector
     assert not source.lookup(b, dict(row, sector="Other"), LOCAL, cache, NOW).sector
-    assert not source.lookup(b, row, LOCAL, cache, NOW + timedelta(days=7, hours=-4)).sector
+    expired = source.lookup(b, row, LOCAL, cache, NOW + timedelta(days=7, hours=-4))
+    assert not expired.sector and "2026-01-12" in expired.note
     assert read.call_count == 1 and row == before
     other = dict(LOCAL, dir="other")
     source.lookup(b, row, other, cache, NOW)
@@ -95,11 +98,22 @@ def test_kr_zero_prefix_and_no_inferred_industry(monkeypatch):
     {"retrieved_at": NOW.isoformat()}, {"retrieved_at": "2025-01-01T00:00:00Z"},
     {"source_as_of": "2099-01-01"}, {"raw_sector": "", "raw_sub_industry": ""},
     {"source_urls": ["https://other.invalid/path"]}, {"current_macro_theme": "other"},
+    {"raw_sector": "A https://example.invalid/path"}, {"raw_sub_industry": "<b>Example</b>"},
+    {"raw_sector": "ref " + "e"*64}, {"raw_sector": "www.example.invalid"},
 ])
 def test_unconfirmed_source_hidden(monkeypatch, changes):
     b, row, _ = lookup(monkeypatch, **changes)
     result = source.lookup(b, row, LOCAL, {}, NOW)
     assert not result.sector and not result.industry and result.note
+
+
+@pytest.mark.parametrize("market,ticker,other", [("US", "BRK.B", "brk.b"), ("KR", "000123", "123")])
+def test_duplicate_outside_visible_filter_blocks_lookup(monkeypatch, market, ticker, other):
+    b, row, read = lookup(monkeypatch, market=market, ticker=ticker)
+    b.cand.loc[1] = dict(row, ticker=other, name="Other",
+                         sub_market="NASDAQ100" if market == "US" else "KOSDAQ")
+    assert not source.lookup(b, row, LOCAL, {}, NOW).sector
+    read.assert_not_called()
 
 
 @pytest.mark.parametrize("kind", ["absent", "waiting", "wrong_run", "unsafe_ref", "future"])
@@ -164,16 +178,31 @@ def test_local_and_github_limit_reads_and_hide_tokens(tmp_path, monkeypatch):
 
 
 def test_corrected_manifest_refreshes_bundle_and_candidates(tmp_path, monkeypatch):
-    monkeypatch.setenv("SECTOR_SOURCE_DISPLAY_ENABLED", "true")
     _, man = core_files(tmp_path)
     src = dict(LOCAL, dir=str(tmp_path))
-    for ticker in ("OLD", "NEW"):
+    for enabled, ticker in [("false", "OLD"), ("true", "NEW"), ("false", "NEW")]:
+        monkeypatch.setenv("SECTOR_SOURCE_DISPLAY_ENABLED", enabled)
         raw = pd.DataFrame([dict(stock_record(), ticker=ticker)]).to_csv(index=False).encode()
         (tmp_path / "latest/candidates.csv").write_bytes(raw)
         man["files"]["candidates.csv"]["sha256"] = hashlib.sha256(raw).hexdigest()
         b, errors = app.load_bundle_cached(str(tmp_path), man["run_id"], src, man)
         assert not errors and not b.core_errors
         assert app.prepare_candidates(b).ticker.tolist() == [ticker]
+
+
+def test_grid_chart_cache_tracks_corrections_with_same_run():
+    script = grid_script(1, 1).replace("f=app.filter", """
+import streamlit as st
+revision = st.session_state.get("revision", "before")
+b.man["files"] = {"charts.json.gz": {"sha256": revision}}
+b.charts["US:T000"]["c"][-1] = 201. if revision == "after" else 101.
+f=app.filter""")
+    at = AppTest.from_string(script, default_timeout=30).run()
+    assert not at.exception
+    first = at.get("plotly_chart")[0].proto.spec
+    at.session_state["revision"] = "after"
+    at.run()
+    assert not at.exception and at.get("plotly_chart")[0].proto.spec != first
 
 
 def test_source_does_not_modify_candidate_values_order_or_exports(monkeypatch):

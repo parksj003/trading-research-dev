@@ -106,6 +106,8 @@ def _ticker(market, value):
 def _label(value):
     if not isinstance(value, str) or not value.isprintable() or len(value) > 200:
         raise ValueError("invalid label")
+    if re.search(r"(?i)://|www\.|<[^>]*>|[a-f0-9]{64}", value):
+        raise ValueError("unexpected content in source label")
     value = value.strip()
     return "" if value.casefold() in {"nan", "none", "unknown", "kospi", "kosdaq"} else value
 
@@ -123,6 +125,14 @@ def _lookup(bundle, row, src, cache, now):
     if row["sub_market"] not in TRACKS[market]:
         return Labels(MISSING)
     code = _ticker(market, row["ticker"])
+    # Grid deduplication and tactical filters can hide another listing with this key.
+    market_rows = bundle.cand[bundle.cand["market"] == market]
+    codes = market_rows["ticker"].astype(str).str.strip().str.upper()
+    if market == "KR":
+        codes = codes.str.zfill(6)
+    matches = market_rows[codes == code]
+    if len(matches) != 1 or matches.iloc[0]["sub_market"] != row["sub_market"]:
+        return Labels(MISSING)
     info = doc["markets"][market]
     if info["status"] not in {"CHECKED", "BASELINE_CREATED", "NOT_DUE"}:
         return Labels("원천 자료 재확인 대기")
@@ -153,10 +163,10 @@ def _lookup(bundle, row, src, cache, now):
     retrieved = aware(obs["retrieved_at"])
     if retrieved > checked:
         return Labels(UNAVAILABLE)
-    if now - retrieved >= WINDOW:
-        return Labels("수집 후 7일 경과 · 원천 자료 재확인 대기")
     provider = _provider(market, obs)
     local = retrieved.astimezone(ZoneInfo("Asia/Seoul" if market == "KR" else "America/New_York"))
+    if now - retrieved >= WINDOW:
+        return Labels(f"마지막 수집일 {local.date()} · 7일 경과로 원천 자료 재확인 대기")
     as_of = date.fromisoformat(obs["source_as_of"]) if obs.get("source_as_of") else None
     if as_of and as_of > local.date():
         return Labels(UNAVAILABLE)
