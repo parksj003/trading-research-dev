@@ -154,7 +154,8 @@ def _lookup(bundle, row, src, cache, now):
             or not re.fullmatch("[a-f0-9]{64}", info["policy_hash"])):
         return Labels(UNAVAILABLE)
     obs = cache["observations"].get(f"{market}:{code}")
-    if (not obs or obs["market"] != market or obs["ticker"] != code
+    if (not obs or obs["market"] != market or not isinstance(obs["ticker"], str)
+            or _ticker(market, obs["ticker"]) != code
             or not str(row["name"]).strip() or obs["name"].strip() != str(row["name"]).strip()
             or obs["source_valid"] is not True or obs["policy_hash"] != info["policy_hash"]):
         return Labels(MISSING)
