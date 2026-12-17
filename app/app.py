@@ -37,6 +37,7 @@ import portfolio_view
 from base_count_view import load_base_counts, attach_base_counts, observation_filters, render_base_panel, add_base_overlay
 import market_intelligence_view
 from sector_review_view import load_sector_review, render_sector_review
+import sector_source
 import sp400_view
 from manual_watchlist_view import PAGE_LABEL as MANUAL_PAGE, render_manual_watchlist
 from manual_snapshot_source import load_published_eod
@@ -432,7 +433,17 @@ def _load_bundle_cached(src_key: str, run_id: str, _src: dict[str, str], _man: d
     return b, hash_errors
 
 
+def _sector_source_enabled() -> bool:
+    return _secret("SECTOR_SOURCE_DISPLAY_ENABLED", "false").lower() == "true"
+
+
+def _manifest_key(man: dict) -> str:
+    # Corrected publications may keep their run ID. All views share the same revision.
+    return hashlib.sha256(json.dumps(man, sort_keys=True).encode()).hexdigest()
+
+
 def load_bundle_cached(src_key: str, run_id: str, _src: dict[str, str], _man: dict[str, Any]) -> tuple[Bundle, list[str]]:
+    src_key = f"{src_key}:{_manifest_key(_man)}"
     try:
         return _load_bundle_cached(src_key, run_id, _src, _man)
     except IncompleteBundle as exc:
@@ -806,7 +817,7 @@ def candle_chart(ch: dict[str, Any], mkt: str, title: str | None = None, bars: i
     return clean_chart(fig, height=height, legend=not compact, title=title)
 
 
-# [P2-12] (run_id, 티커, 봉수, 테마, 컴팩트여부) 단위로 캔들 차트 JSON을 캐시하여 페이지/정렬 변경 시 재생성 방지
+# 게시 판본과 티커, 봉수, 테마, 컴팩트 여부별로 차트 JSON을 캐시한다.
 @st.cache_data(ttl=MANIFEST_TTL_SEC, show_spinner=False, max_entries=512)
 def cached_candle_json(run_id: str, ck: str, mkt: str, bars: int, compact: bool, theme_mode: str, _ch: dict[str, Any]) -> str:
     del run_id, ck, theme_mode
@@ -2391,7 +2402,7 @@ def _cached_prepare_candidates(run_id: str, _cand: pd.DataFrame, _watch: pd.Data
 
 
 def prepare_candidates(b: Bundle) -> pd.DataFrame:
-    frame = _cached_prepare_candidates(str(b.man.get("run_id", "")), b.cand, b.watch, b.h_cand)
+    frame = _cached_prepare_candidates(_manifest_key(b.man), b.cand, b.watch, b.h_cand)
     return attach_base_counts(frame, b.base_observations, b.base_source)
 
 
@@ -2723,6 +2734,8 @@ def render_grid_stock_diagnostics(b: Bundle, r: pd.Series, ch: dict | None) -> N
         close_col.button("닫기", key=f"grid_detail_close_{key}", on_click=choose_grid_stock, args=(key,))
         st.caption("차트·카드에서 확인한 요약은 반복하지 않습니다. 추가 진단을 선택하세요.")
         modes = ["7대 추세·배분", "손익비 1R·2R·3R", "베이스 관측", "RS·탑다운 이력", "차트 확대"]
+        if _sector_source_enabled():
+            modes.append("업종 근거")
         mode = st.radio("정밀 진단 항목", modes, horizontal=True, key=f"grid_detail_mode_{key}")
         if mode == modes[0]:
             render_stock_sepa_checklist(r)
@@ -2759,7 +2772,9 @@ def render_grid_stock_diagnostics(b: Bundle, r: pd.Series, ch: dict | None) -> N
                 st.caption("실제 저장된 분석일을 기준으로 표시하며, 기록이 없는 날짜는 추정하지 않습니다.")
             else:
                 st.info("저장된 RS·탑다운 점수 이력이 2개 분석일 미만입니다.")
-        else:
+        elif mode == "업종 근거" and mode in modes:
+            sector_source.render(b, r, get_source())
+        elif mode == "차트 확대":
             if not ch or not ch.get("d"):
                 st.info("게시된 가격 차트가 없어 확대 차트를 표시할 수 없습니다.")
             else:
@@ -2802,7 +2817,7 @@ def render_missing_stock_analyzer(b: Bundle, f: pd.DataFrame, missing_rows: list
 @st.fragment
 def render_multi_chart_grid(b: Bundle, f: pd.DataFrame) -> None:
     st.markdown("#### 🖼️ 멀티플 차트 그리드 (Multi-Chart Grid)")
-    run_id = str(b.man.get("run_id", ""))
+    revision = _manifest_key(b.man)
     theme_mode = "dark" if is_dark_mode() else "light"
 
     chart_rows, missing_rows, invalid = tactical_chart_rows(f, b.charts)
@@ -2926,7 +2941,7 @@ def render_multi_chart_grid(b: Bundle, f: pd.DataFrame) -> None:
                 note = getattr(r, "portfolio_alloc_note", None)
                 if isinstance(note, str) and note.strip():
                     st.caption(f"모델 배분 사유: {note}")
-                fig_json = cached_candle_json(run_id, ck, mkt, bars_win, compact_mode, theme_mode, ch)
+                fig_json = cached_candle_json(revision, ck, mkt, bars_win, compact_mode, theme_mode, ch)
                 fig = go.Figure(json.loads(fig_json))
                 show_plotly(fig, key=f"mc_{mkt}_{tkr}_{start_i + i}_{n_cols}_{bars_win}")
                 st.caption(stock_grid_health_summary(r._asdict()))
