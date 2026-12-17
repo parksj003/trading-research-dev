@@ -4,7 +4,7 @@ import gzip
 import hashlib
 import json
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock
+from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 import pandas as pd
@@ -12,6 +12,7 @@ from streamlit.testing.v1 import AppTest
 
 import app
 import sector_source as source
+from gpt_export import build_analysis_export
 from test_bundle_recovery import fixture as core_files
 from test_chart_views import stock_record
 from sector_review_view import load_sector_review
@@ -23,7 +24,7 @@ URL = "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies"
 LOCAL = {"mode": "local", "dir": "example"}
 
 
-def fixture(market="US", ticker="BRK.B", now=NOW, **changes):
+def fixture(market="US", ticker="BRK.B", now=NOW, observation=None, **changes):
     kr = market == "KR"
     checked = now - timedelta(hours=3)
     policy = "a" * 64
@@ -37,6 +38,7 @@ def fixture(market="US", ticker="BRK.B", now=NOW, **changes):
                raw_sector="전기·전자" if kr else "Health Care",
                raw_sub_industry="" if kr else "Life Sciences Tools & Services")
     obs.update(changes)
+    obs.update(observation or {})
     info = dict(status="CHECKED", checked_at=checked.isoformat(), policy_hash=policy,
                 observed=1, blocked=0)
     state = dict(schema="sector-review-state-1", markets={market: info},
@@ -61,6 +63,22 @@ def lookup(monkeypatch, **changes):
     read = Mock(return_value=data)
     monkeypatch.setattr(source, "_read", read)
     return b, row, read
+
+
+@pytest.mark.parametrize("market,ticker,observed,valid", [
+    ("US", "BRK.B", " brk.b ", True),
+    ("KR", "000123", "123", True),
+    ("US", "BRK.B", "BRK-B", False),
+    ("KR", "000123", "124", False),
+    ("US", "NONE", None, False),
+])
+def test_observation_ticker_identity(monkeypatch, market, ticker, observed, valid):
+    b, row, read = lookup(monkeypatch, market=market, ticker=ticker, observation={"ticker": observed})
+    cache = {}
+    assert bool(source.lookup(b, row, LOCAL, cache, NOW).sector) == valid
+    if valid:
+        assert source.lookup(b, row, LOCAL, cache, NOW).sector
+        read.assert_called_once()
 
 
 def test_verified_cache_rechecks_identity_expiry_and_corrected_publication(monkeypatch):
@@ -207,19 +225,42 @@ f=app.filter""")
 
 def test_source_does_not_modify_candidate_values_order_or_exports(monkeypatch):
     b, row, read = lookup(monkeypatch)
-    records = [dict(stock_record(), **row, sector_power=65., is_actionable=True, selected=True),
-               dict(stock_record(), ticker="NEXT", selected=False, sector_power=52.)]
-    b = app.Bundle(man=b.man, summ={}, cand=pd.DataFrame(records),
+    records = [dict(stock_record(), **row, sector_power=65., is_actionable=True, selected=True,
+                    in_buy_zone=True, is_true_vcp=True, portfolio_alloc_pct=4.),
+               dict(stock_record(), ticker="NEXT", selected=False, sector_power=52.,
+                    in_buy_zone=False, is_true_vcp=False, is_actionable=False)]
+    candidates = pd.DataFrame(records)
+    b = app.Bundle(man=b.man, summ={}, cand=candidates, watch=candidates.iloc[:1].copy(),
                    sector_review=b.sector_review, sector_review_source=b.sector_review_source)
     original = b.cand.to_csv(index=False)
+
+    def snapshot():
+        prepared = app.prepare_candidates(b)
+        frames = [prepared]
+        for mode in ("CAUTION", "ATTACK", "RISK_OFF"):
+            filtered = app.filter_by_tactical_mode(prepared, mode, False, False, False, 0, ["Tech"], "")
+            allocated = app.allocation_view(filtered, dict(scale_kr=1., scale_us=.5))
+            assert allocated.ticker.tolist() == ["BRK.B"]
+            assert allocated.portfolio_alloc_pct.tolist() == [2.]
+            frames.extend([filtered, allocated])
+        with patch("gpt_export.datetime", wraps=datetime) as clock:
+            clock.now.return_value = NOW
+            export = build_analysis_export(b.man, b.summ, b.watch, b.cand, b.sectors)
+        assert "BRK.B" in export.text and "Health Care" not in export.text
+        return frames, export.text
+
     monkeypatch.setenv("SECTOR_SOURCE_DISPLAY_ENABLED", "false")
-    before = app.prepare_candidates(b)
+    before, baseline = snapshot()
     monkeypatch.setenv("SECTOR_SOURCE_DISPLAY_ENABLED", "true")
-    after = app.prepare_candidates(b)
     read.assert_not_called()
-    assert source.lookup(b, after.iloc[0], LOCAL, {}, NOW).sector
-    pd.testing.assert_frame_equal(before, after)
-    assert b.cand.to_csv(index=False) == original
+    assert source.lookup(b, app.prepare_candidates(b).iloc[0], LOCAL, {}, NOW).sector == "Health Care"
+    for enabled in ("true", "false"):
+        monkeypatch.setenv("SECTOR_SOURCE_DISPLAY_ENABLED", enabled)
+        after, exported = snapshot()
+        for expected, actual in zip(before, after, strict=True):
+            pd.testing.assert_frame_equal(expected, actual)
+        assert exported == baseline
+        assert b.cand.to_csv(index=False) == original
 
 
 def test_subindustry_without_sector_and_mixed_providers(monkeypatch):
