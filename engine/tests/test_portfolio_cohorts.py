@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import copy
 import csv
+from datetime import datetime
 import json
 from pathlib import Path
 import subprocess
@@ -185,13 +186,27 @@ def git(repo, *args):
     return subprocess.check_output(["git", "-C", repo, *args], text=True).strip()
 
 
-def pinned_repo(repo, *, candidates=None):
+def pin_edition(repo, publish):
     repo.mkdir()
     git(repo, "init", "-q")
     git(repo, "config", "core.autocrlf", "false")
     commit = ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm")
     git(repo, *commit, "parent", "--allow-empty")
     parent = git(repo, "rev-parse", "HEAD")
+    available_at = publish(parent)
+    git(repo, "add", ".")
+    git(repo, *commit, "edition")
+    head = git(repo, "rev-parse", "HEAD")
+    return dict(evidence(head), events=[dict(kind="publish", available_at=available_at,
+                receipt=dict(after=head, before=parent, ref="refs/heads/main", activity_type="push",
+                             timestamp=available_at))])
+
+
+def pinned_repo(repo, *, candidates=None):
+    return pin_edition(repo, lambda _: write_edition(repo, candidates))
+
+
+def write_edition(repo, candidates):
     meta, files = publication(DAY)
     market = snapshot()
     if candidates is None:
@@ -216,14 +231,49 @@ def pinned_repo(repo, *, candidates=None):
         raw = path.read_bytes()
         manifest["files"][filename] = dict(sha256=core.digest(raw), bytes=len(raw), rows=len(content))
     (root / "manifest.json").write_bytes(core.encode(manifest))
-    git(repo, "add", ".")
-    git(repo, *commit, "edition")
-    head = git(repo, "rev-parse", "HEAD")
-    return dict(evidence(head), events=[dict(kind="publish", available_at=meta["available_at"],
-                receipt=dict(after=head, before=parent, ref="refs/heads/main", activity_type="push",
-                             timestamp=meta["available_at"]))])
+    return meta["available_at"]
 
 
+def publish_tracks(repo, parent, rows, monkeypatch):
+    from test_chart_publish import publication_row
+    from watchlist import trend_watchlist as publisher
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromisoformat(DAY + "T22:00:00+00:00").astimezone(tz)
+
+    monkeypatch.setenv("GITHUB_SHA", parent)
+    monkeypatch.setattr(publisher, "datetime", Clock)
+    for market in ("US", "KR"):
+        monkeypatch.setattr(publisher, market + "_HISTORY_CACHE_DIR", repo.parent / market)
+    selected, candidates, regimes = {}, {}, {}
+    for row in rows:
+        track = row["sub_market"]
+        item = publication_row(row["ticker"], True) | row
+        picked = item.pop("selected")
+        candidates[track] = pd.DataFrame([item])
+        selected[track] = candidates[track].copy() if picked else candidates[track].iloc[:0]
+        regimes[track] = dict(signal_light="ATTACK", regime="ATTACK", regime_quality="ok",
+                              benchmark=track, as_of=DAY)
+    out = publisher._publish_artifacts(
+        DAY, selected, candidates, regimes, {}, pd.DataFrame(), pd.DataFrame(),
+        copy.deepcopy(DEFAULT_CONFIG), base_dir=(repo / core.CORE_PATH).parent)
+    assert out and not publisher.validate_published_dir(out)
+    with (out / "candidates.csv").open(encoding="utf-8-sig") as source:
+        actual = sorted((r["sub_market"], r["ticker"], r["selected"]) for r in csv.DictReader(source))
+    assert actual == sorted((r["sub_market"], r["ticker"], str(r["selected"])) for r in rows)
+    with (out.parent / "history/candidates_daily.csv").open(encoding="utf-8-sig") as source:
+        history = list(csv.DictReader(source))
+    assert len(history) == 1
+    picked_tracks = {r["sub_market"] for r in rows if r["selected"]}
+    assert history[0]["selected"] == str(bool(picked_tracks))
+    if picked_tracks:
+        assert history[0]["sub_market"] in picked_tracks
+    return DAY + "T22:05:00Z"
+
+
+@pytest.mark.parametrize("real_publish", [False, True], ids=["fixture", "publisher"])
 @pytest.mark.parametrize("reverse", [False, True], ids=["sp-first", "nasdaq-first"])
 @pytest.mark.parametrize("sp_selected,nasdaq_selected,expected", [
     (True, False, "SP500"),
@@ -231,7 +281,7 @@ def pinned_repo(repo, *, candidates=None):
     (True, True, "withheld"),
     (False, False, "no_candidate"),
 ])
-def test_published_selection_is_track_specific(tmp_path, reverse, sp_selected, nasdaq_selected, expected):
+def test_published_selection_is_track_specific(tmp_path, monkeypatch, real_publish, reverse, sp_selected, nasdaq_selected, expected):
     """Exercise the consumer with per-track flags from a pinned synthetic edition."""
     rows = [dict(candidate(1), selected=sp_selected),
             dict(candidate(1), sub_market="NASDAQ100", selected=nasdaq_selected)]
@@ -243,7 +293,10 @@ def test_published_selection_is_track_specific(tmp_path, reverse, sp_selected, n
     if reverse:
         rows.reverse()
     repo, root = tmp_path / "repo", tmp_path / "study"
-    receipt = pinned_repo(repo, candidates=rows)
+    if real_publish:
+        receipt = pin_edition(repo, lambda parent: publish_tracks(repo, parent, rows, monkeypatch))
+    else:
+        receipt = pinned_repo(repo, candidates=rows)
     status = store.capture(root, repo, receipt, READY)
     plan = json.loads((root / "inputs/US" / (DAY + ".json")).read_bytes())["plan"]
 
@@ -255,6 +308,9 @@ def test_published_selection_is_track_specific(tmp_path, reverse, sp_selected, n
         for orders in plan["plans"].values():
             assert [order["ticker"] for order in orders] == ["SYN01"]
             assert orders[0]["quantity"] == pytest.approx(orders[0]["planned_pct"] / 105)
+        prices = bars(plan)
+        results = store.evaluate(root, "US", DAY, lambda *_: prices, LATE)
+        assert len(results) == 6 and all(row["status"] == "complete" for row in results)
     else:
         assert status == expected
         assert plan["reason"] == ("CONFLICTING_CANDIDATE" if expected == "withheld" else "")
