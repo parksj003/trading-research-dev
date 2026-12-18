@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import copy
 import csv
+import json
 from pathlib import Path
 import subprocess
 from types import SimpleNamespace
@@ -184,7 +185,7 @@ def git(repo, *args):
     return subprocess.check_output(["git", "-C", repo, *args], text=True).strip()
 
 
-def pinned_repo(repo):
+def pinned_repo(repo, *, candidates=None):
     repo.mkdir()
     git(repo, "init", "-q")
     git(repo, "config", "core.autocrlf", "false")
@@ -193,8 +194,9 @@ def pinned_repo(repo):
     parent = git(repo, "rev-parse", "HEAD")
     meta, files = publication(DAY)
     market = snapshot()
-    rows = [candidate(0), dict(candidate(1), sub_market="NASDAQ100")]
-    files["candidates.csv"] = rows
+    if candidates is None:
+        candidates = [candidate(0), dict(candidate(1), sub_market="NASDAQ100")]
+    files["candidates.csv"] = candidates
     files["summary.json"].update(d_str=DAY, regimes=market["regimes"],
                                  market_limits={"US": market["published_limits"]})
     root = repo / core.CORE_PATH
@@ -220,6 +222,47 @@ def pinned_repo(repo):
     return dict(evidence(head), events=[dict(kind="publish", available_at=meta["available_at"],
                 receipt=dict(after=head, before=parent, ref="refs/heads/main", activity_type="push",
                              timestamp=meta["available_at"]))])
+
+
+@pytest.mark.parametrize("reverse", [False, True], ids=["sp-first", "nasdaq-first"])
+@pytest.mark.parametrize("sp_selected,nasdaq_selected,expected", [
+    (True, False, "SP500"),
+    (False, True, "NASDAQ100"),
+    (True, True, "withheld"),
+    (False, False, "no_candidate"),
+])
+def test_published_selection_is_track_specific(tmp_path, reverse, sp_selected, nasdaq_selected, expected):
+    """Exercise the consumer with per-track flags from a pinned synthetic edition."""
+    rows = [dict(candidate(1), selected=sp_selected),
+            dict(candidate(1), sub_market="NASDAQ100", selected=nasdaq_selected)]
+    # Keep both-selected rows identical except for track, but make a price leak
+    # from an unselected track observable in either input order.
+    for row in rows:
+        if not row["selected"]:
+            row["buy_zone_high"] = 102
+    if reverse:
+        rows.reverse()
+    repo, root = tmp_path / "repo", tmp_path / "study"
+    receipt = pinned_repo(repo, candidates=rows)
+    status = store.capture(root, repo, receipt, READY)
+    plan = json.loads((root / "inputs/US" / (DAY + ".json")).read_bytes())["plan"]
+
+    if expected in ("SP500", "NASDAQ100"):
+        assert status == "ready"
+        assert [(r["sub_market"], r["ticker"]) for r in plan["eligible"]] == [(expected, "SYN01")]
+        assert plan["eligible"][0]["buy_zone_high"] == 105
+        assert set(plan["plans"]) == {"sequential", "equal10"}
+        for orders in plan["plans"].values():
+            assert [order["ticker"] for order in orders] == ["SYN01"]
+            assert orders[0]["quantity"] == pytest.approx(orders[0]["planned_pct"] / 105)
+    else:
+        assert status == expected
+        assert plan["reason"] == ("CONFLICTING_CANDIDATE" if expected == "withheld" else "")
+        assert not plan["eligible"] and not any(plan["plans"].values())
+        results = store.evaluate(root, "US", DAY, lambda *_: pytest.fail("unexpected price read"), LATE)
+        assert len(results) == 6
+        assert all(row["status"] == expected for row in results)
+        assert all(row["return_pct"] == (None if expected == "withheld" else 0) for row in results)
 
 
 @pytest.mark.parametrize("setting", [None, "false"])
