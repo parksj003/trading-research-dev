@@ -4960,7 +4960,9 @@ def update_candidate_history(base: Path, cand: pd.DataFrame, d_str: str, keep_da
     c = cand.copy()
     act = c["is_actionable"].astype(str).str.lower().eq("true") if "is_actionable" in c.columns else pd.Series(False, index=c.index)
     sel = c["selected"].astype(str).str.lower().eq("true") if "selected" in c.columns else pd.Series(False, index=c.index)
-    c = c[act | sel].copy()
+    # 종목별 하루 한 행만 남으므로 미선발 매수검토 행이 선발 트랙을 덮어쓰지 않도록 한다.
+    has_selection = sel.groupby([c["market"].astype(str), c["ticker"].astype(str)]).transform("any")
+    c = c[sel | (act & ~has_selection)].copy()
     if c.empty:
         return 0
     c.insert(0, "date", d_str)
@@ -5357,9 +5359,10 @@ def _publish_artifacts(d_str: str, track_results: dict[str, pd.DataFrame], track
         all_sel_df, action_df = _ensure_market_col(all_sel_df), _ensure_market_col(action_df)
         frames = [df for df in (track_all_passed or {}).values() if df is not None and not df.empty]
         cand = _ensure_market_col(pd.concat(frames, ignore_index=True)) if frames else pd.DataFrame()
-        sel_keys = set(zip(all_sel_df["market"].astype(str), all_sel_df["ticker"].astype(str))) if not all_sel_df.empty else set()
         if not cand.empty:
-            cand["selected"] = [(str(m), str(t)) in sel_keys for m, t in zip(cand["market"], cand["ticker"])]
+            identity = ["market", "sub_market", "ticker"]
+            sel_keys = set(all_sel_df[identity].astype(str).itertuples(index=False, name=None)) if not all_sel_df.empty else set()
+            cand["selected"] = [k in sel_keys for k in cand[identity].astype(str).itertuples(index=False, name=None)]
         else:
             cand = pd.DataFrame(columns=CONTRACT_REQUIRED["candidates.csv"])
         wl_cols = [c for c in WATCHLIST_COLS if c in action_df.columns] if not action_df.empty else WATCHLIST_COLS
