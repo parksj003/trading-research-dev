@@ -437,6 +437,15 @@ def _sector_source_enabled() -> bool:
     return _secret("SECTOR_SOURCE_DISPLAY_ENABLED", "false").lower() == "true"
 
 
+def _render_optional_blue_dot(source):
+    try:
+        if _secret("BLUE_DOT_DISPLAY", "false").lower() == "true":
+            import blue_dot_view
+            blue_dot_view.render(lambda rel: _read_raw(source, rel))
+    except Exception:
+        st.info("Blue Dot 관찰 자료를 표시할 수 없습니다.")
+
+
 def _manifest_key(man: dict) -> str:
     # Corrected publications may keep their run ID. All views share the same revision.
     return hashlib.sha256(json.dumps(man, sort_keys=True).encode()).hexdigest()
@@ -3815,6 +3824,8 @@ def main() -> None:
             manual_doc, manual_status = load_published_eod(manual_key, lambda rel: _read_raw(manual_src, rel))
         else:
             manual_doc, manual_status = {}, {"status": "unconfigured", "reason": "EOD 데이터 소스가 설정되지 않았습니다."}
+        if manual_src:
+            _render_optional_blue_dot(manual_src)
         render_manual_watchlist(theme="dark" if is_dark_mode() else "light", snapshot=manual_doc, source_state=manual_status)
         return
 
