@@ -33,6 +33,7 @@ import logging
 import os
 import re
 import statistics
+import tempfile
 import sys
 import time
 from collections import Counter
@@ -2896,51 +2897,168 @@ def aggregate_holdings(rows: list) -> list:
     return sorted(agg.values(), key=lambda x: (x["currency"] != "KRW", -x["value"]))
 
 
-def _alert_once(key: str, text: str) -> bool:
-    """같은 알림은 3일간 한 번만 텔레그램으로 보낸다(실행 경고가 아닌 일반 알림). 발송했으면 True."""
-    sent = _read_cache("alerts_v1") or {}
-    today = datetime.now(KST).strftime("%Y-%m-%d")
-    if key in sent:
-        return False
-    ok = send_telegram_message(text)
-    if ok:
-        keep = {k: d for k, d in sent.items() if d >= (datetime.now(KST) - timedelta(days=3)).strftime("%Y-%m-%d")}
-        keep[key] = today
-        _write_cache("alerts_v1", keep)
-    return bool(ok)
-
-
+# Display priority follows holding_flags. Only previously unsent reasons count.
 RISK_TITLE = {"breach": "🛑 손절가 이탈", "near": "⚠️ 손절 임박", "trail": "⛔ 트레일링 이탈"}
 
 
+def _alert_history(now):
+    raw = _read_cache("alerts_v1")
+    if not isinstance(raw, dict):
+        if os.path.exists(os.path.join(CACHE_DIR, "alerts_v1.json")):
+            logger.warning("위험 알림 기록 읽기 실패. 중복 발송 가능")
+        return {}
+    cutoff = (now - timedelta(days=3)).date().isoformat()
+    today = now.date().isoformat()
+    return {key: date for key, date in raw.items() if isinstance(date, str) and cutoff <= date <= today}
+
+
+def _send_alert(text, keys, sent, now):
+    """Commit only the keys carried in this message. Never log account or chat data."""
+    try:
+        if not send_telegram_message(text):
+            logger.warning("위험 알림 전송 실패")
+            return
+    except (requests.RequestException, ValueError):
+        logger.warning("위험 알림 요청 오류")
+        return
+    sent.update(dict.fromkeys(keys, now.date().isoformat()))
+    # Keep the last good cache if a write is interrupted.
+    path = os.path.join(CACHE_DIR, "alerts_v1.json")
+    try:
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=CACHE_DIR) as folder:
+            pending = os.path.join(folder, "alerts_v1.json")
+            with open(pending, "w", encoding="utf-8") as f:
+                json.dump(sent, f, ensure_ascii=False)
+            os.replace(pending, path)
+    except OSError:
+        logger.warning("위험 알림 기록 저장 실패. 다음 실행에서 중복 발송 가능")
+
+
+def _risk_entry(item, risk, info, day, sent, unique_code):
+    cur, market, code = item["currency"], item["market"], item["code"]
+    reasons = {}
+    # Card-only indicators can be absent without invalidating stop signals.
+    trend = {"trail": info.get("trail"), "vs50": ""} if info else None
+    try:
+        flags = holding_flags(item, trend, risk)
+    except (KeyError, TypeError, ValueError):
+        logger.warning("추세 정보 확인 불가. 손절 기준만 점검")
+        flags = holding_flags(item, None, risk)
+    stop = round(risk["stop"] or 0, 2)
+    for kind, text in flags:
+        if kind not in RISK_TITLE:
+            continue
+        key = f"risk_{kind}_{market}_{cur}_{code}_{day}_{stop}"
+        # Pre-upgrade cache entries cannot disambiguate cross-market codes.
+        legacy = f"risk_{kind}_{code}_{day}_{stop}"
+        if key in sent or (unique_code and legacy in sent):
+            continue
+        reasons[kind] = (key, html.escape(text))
+    if not reasons:
+        return None
+    name = " ".join(item["name"].split())
+    if len(name) > 80:
+        name = name[:79] + "…"
+    if len(code) > 64:
+        code = code[:48] + "…" + hashlib.sha256(code.encode()).hexdigest()[:10]
+    price, avg = risk["price"], risk["avg"]
+    change = f"{(price / avg - 1) * 100:+.1f}%" if avg else "수익률 미확인"
+    multiple = f" · {risk['R']:+.1f}R" if risk["R"] is not None else ""
+    lines = [
+        f"<b>{html.escape(name)}</b> ({html.escape(code)} · {html.escape(market+'/'+cur)})",
+        " / ".join(text for _, text in reasons.values()),
+        f"NH 평가 {_fmt_money(price, cur)} · 평단 {_fmt_money(avg, cur)} · {change}{multiple}",
+    ]
+    if "trail" in reasons:
+        as_of = str(info.get("as_of") or "")
+        try:
+            date = datetime.strptime(as_of, "%Y-%m-%d").date().isoformat()
+        except ValueError:
+            date = "미확인"
+        lines.append("Yahoo 사용 일봉 " + date)
+    body = "\n".join(lines)
+    if len(body.encode("utf-16-le")) > 6800:
+        # Even malformed source fields must not discard all signals for an item.
+        labels = " / ".join(RISK_TITLE[k] for k in reasons)
+        body = f"{html.escape(code)} · {html.escape(market[:8]+'/'+cur[:8])}\n{labels} · 상세 정보 길이 초과"
+    return next(iter(reasons)), body, [key for key, _ in reasons.values()]
+
+
+def _risk_messages(entries, now):
+    """Pack complete escaped items. Plain fallback can only shorten this tag set."""
+    if not entries:
+        return
+    counts = Counter(kind for kind, _, _ in entries)
+    totals = " · ".join(f"{RISK_TITLE[k]} {counts[k]}" for k in RISK_TITLE if counts[k])
+    header = (f"<b>위험 알림 · 계좌 합산</b> · {now:%Y-%m-%d %H:%M} KST\n"
+              f"이번 발송 대상 {len(entries)}종목 · 대표 사유별 집계\n{totals}\n"
+              "NH 평가 시각·장 구분 미확인")
+    # One item per message is the upper bound on the number of parts.
+    prefix = f"{header} ({len(entries)}/{len(entries)})"
+    budget = 8000 - len(prefix.encode("utf-16-le"))
+    chunks = []
+    body, keys, group, size = [], [], None, 0
+    priority = {kind: index for index, kind in enumerate(RISK_TITLE)}
+    for kind, text, item_keys in sorted(entries, key=lambda entry: priority[entry[0]]):
+        title = f"\n\n<b>{RISK_TITLE[kind]}</b>"
+        block = (title if kind != group else "") + "\n" + text
+        if body and size + len(block.encode("utf-16-le")) > budget:
+            chunks.append(("".join(body), keys))
+            body, keys, group, size = [], [], None, 0
+            block = title + "\n" + text
+        length = len(block.encode("utf-16-le"))
+        body.append(block)
+        keys.extend(item_keys)
+        size += length
+        group = kind
+    if body:
+        chunks.append(("".join(body), keys))
+    for index, (body, keys) in enumerate(chunks, 1):
+        part = f" ({index}/{len(chunks)})" if len(chunks) > 1 else ""
+        yield header + part + body, keys
+
+
 def risk_check(repo, now: datetime, context=None, daily=None):
-    """보유 종목의 손절 임박·이탈, 트레일링 이탈, 히트 초과를 텔레그램으로 알린다(같은 상태는 한 번). 실시간이 아니라 매시 실행 기준이며,
-    실제 손절은 증권사 조건(스탑) 주문으로 거는 것을 전제로 한 보조 알림이다."""
+    """Bundle pending reasons per aggregate holding without changing risk calculations."""
     if not LIMITS["risk_alerts"] or not (NH_APP_KEY and NH_APP_SECRET and ACCOUNTS):
+        return
+    if not all(str(v or "").strip() for v in (TG_BOT_TOKEN, TG_CHAT_ID)):
+        logger.warning("위험 알림 설정 미완료. 발송 및 성공 기록 생략")
         return
     hc = context if context is not None else holdings_context(repo, now, with_links=False, with_recon=False, daily=daily)
     if hc["errs"] or not hc["rows"]:
         return
-    items = aggregate_holdings(hc["rows"])
-    risks = {id(i): holding_risk(i, hc["levels"].get((i["code"], i["currency"]))) for i in items}
+    now = now.astimezone(KST)
     day = now.strftime("%Y%m%d")
-    for i in items:
-        rk, info = risks[id(i)], hc["tech"].get((i["market"], i["code"]))
-        for kind, text in holding_flags(i, info, rk):
-            if kind not in RISK_TITLE:
-                continue
-            cur = i["currency"]
-            body = (f"{RISK_TITLE[kind]} <b>{html.escape(i['name'])}</b> ({i['code']})\n{html.escape(text)}\n"
-                    f"현재 {_fmt_money(rk['price'], cur)} · 평단 {_fmt_money(rk['avg'], cur)} ({(rk['price'] / rk['avg'] - 1) * 100:+.1f}%)"
-                    + (f" · {rk['R']:+.1f}R" if rk["R"] is not None else ""))
-            _alert_once(f"risk_{kind}_{i['code']}_{day}_{round(rk['stop'] or 0, 2)}", body)
+    sent = _alert_history(now)
+    items = aggregate_holdings(hc["rows"])
+    code_counts = Counter(item["code"] for item in items)
+    risks, entries = {}, []
+    for item in items:
+        try:
+            risk = holding_risk(item, hc["levels"].get((item["code"], item["currency"])))
+            if not all(math.isfinite(risk[k]) for k in ("avg", "price")) or not math.isfinite(risk["open_risk"] or 0):
+                raise ValueError("invalid risk")
+            risks[id(item)] = risk
+            info = hc["tech"].get((item["market"], item["code"]))
+            entry = _risk_entry(item, risk, info, day, sent, code_counts[item["code"]] == 1)
+            if entry:
+                entries.append(entry)
+        except (ArithmeticError, KeyError, TypeError, ValueError):
+            logger.warning("보유 종목 위험 정보 일부 확인 불가")
+    for text, keys in _risk_messages(entries, now):
+        _send_alert(text, keys, sent, now)
+    if len(risks) != len(items):
+        return  # A partial total must not be reported as portfolio heat.
     fx = None
     if any(i["currency"] == "USD" for i in items):  # 달러 자산이 있으면 히트 환산용 환율 조회(야후 KRW=X)
         _, fxc, _, _ = fetch_yf_history("KRW=X", "5d", quiet=True)
         fx = fxc[-1] if fxc else None
     heat = portfolio_heat(items, risks, fx)
-    if heat and heat["pct"] is not None and heat["pct"] > LIMITS["max_heat_pct"]:
-        _alert_once(f"heat_{day}", f"🔥 <b>포트폴리오 히트 {heat['pct']:.1f}%</b> — 한도 {LIMITS['max_heat_pct']:g}% 초과\n전 종목 손절가 도달 시 -{heat['risk']:,.0f}")
+    if heat and heat["pct"] is not None and heat["pct"] > LIMITS["max_heat_pct"] and f"heat_{day}" not in sent:
+        text = f"🔥 <b>포트폴리오 히트 {heat['pct']:.1f}%</b> — 한도 {LIMITS['max_heat_pct']:g}% 초과\n전 종목 손절가 도달 시 -{heat['risk']:,.0f}"
+        _send_alert(text, [f"heat_{day}"], sent, now)
 
 
 def _risk_cell(item: dict, rk: dict, compact: bool = False) -> str:
