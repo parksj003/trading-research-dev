@@ -3217,6 +3217,37 @@ def observation_tickers(cfg, market):
     return set(symbols.str.zfill(6) if market == "KR" else symbols)
 
 
+def _blue_scan(market):
+    if os.getenv("BLUE_DOT_OBSERVE", "").lower() != "true":
+        return None
+    try:
+        if __package__:
+            from .blue_dot import Scan
+        else:
+            from blue_dot import Scan
+        return Scan(market, get_calendar(market))
+    except Exception as exc:
+        LOG.warning("Blue Dot observation unavailable: %s", type(exc).__name__)
+        return None
+
+
+def _add_blue(scan, *args):
+    try:
+        scan.add(*args)
+        return scan
+    except Exception as exc:
+        LOG.warning("Blue Dot observation disabled for market: %s", type(exc).__name__)
+        return None
+
+
+def _finish_blue(scan, failures, regimes, health):
+    try:
+        return scan.finish(failures, regimes, health["stale_cache"], health.get("kr_universe_as_of"))
+    except Exception as exc:
+        LOG.warning("Blue Dot observation skipped: %s", type(exc).__name__)
+        return {}
+
+
 def run_kr_tracks(
     cfg: dict,
     overrides: dict[str, tuple[str, str]],
@@ -3258,6 +3289,7 @@ def run_kr_tracks(
     pre_reg_kospi = calc_market_regime(kospi_bench, below_200, f"KOSPI ({cfg['market_regime'].get('kospi_benchmark', '1001')})")
     pre_reg_kosdaq = calc_market_regime(kosdaq_bench, below_200, f"KOSDAQ ({cfg['market_regime'].get('kosdaq_benchmark', '2001')})")
 
+    blue = _blue_scan("KR")
     raw_by_track: dict[str, list[dict[str, Any]]] = {"KOSPI": [], "KOSDAQ": []}
     breadth_by_track: dict[str, list[dict[str, Any]]] = {"KOSPI": [], "KOSDAQ": []}
     health_stats = {"kr_universe": len(universe), "kr_processed": 0, "kr_failed": 0, "kr_unclassified": 0, "kr_stale_tickers": 0, "stale_cache": bool(universe["is_stale_cache"].iloc[0]) if ("is_stale_cache" in universe.columns and not universe.empty) else False, "as_of": str(universe["universe_as_of"].iloc[0]) if ("universe_as_of" in universe.columns and not universe.empty) else "-"}
@@ -3288,6 +3320,8 @@ def run_kr_tracks(
             if not hist.empty:
                 kr_price_dates.append(str(hist.index[-1].date()))
             if hist.empty or float(hist["Close"].iloc[-1]) < min_price:
+                if blue is not None:
+                    blue = _add_blue(blue, sub_mkt, tkr, item.name, hist, b_hist, None, "최저 주가 미달")
                 continue
 
             # Breadth(시장 내부 체력)는 거래대금 필터 이전에 전체 유니버스(200거래일 이상)로 측정
@@ -3316,9 +3350,13 @@ def run_kr_tracks(
                 avg_t20 = float(hist["Turnover"].tail(20).mean())
                 avg_t5 = float(hist["Turnover"].tail(5).mean())
                 if max(avg_t20, avg_t5) < min_turnover:
+                    if blue is not None:
+                        blue = _add_blue(blue, sub_mkt, tkr, item.name, hist, b_hist, None, "거래대금 미달")
                     continue
 
             feat = compute_features(hist, b_hist, cfg, rs_mode=rs_mode, is_risk_off=is_risk_off, is_megacap=(float(item.market_cap) >= 20_000_000_000_000))
+            if blue is not None:
+                blue = _add_blue(blue, sub_mkt, tkr, item.name, hist, b_hist, feat)
             if feat is None:
                 continue
             health_stats["kr_processed"] += 1
@@ -3396,6 +3434,8 @@ def run_kr_tracks(
         "sub_df": kr_sub_df,
         "turnaround": pd.concat(list(turn_map.values()), ignore_index=True) if turn_map else pd.DataFrame(),
     }
+    if blue is not None:
+        extra_meta["blue_dot"] = _finish_blue(blue, {"KOSPI": fail_kospi, "KOSDAQ": fail_kosdaq}, regimes, health_stats)
     return res_map, all_map, kr_merged_all, regimes, extra_meta
 
 def run_us_tracks(
@@ -3436,6 +3476,7 @@ def run_us_tracks(
     pre_reg_ndx = calc_market_regime(qqq_hist, below_200, f"NASDAQ 100 ({qqq_tkr})")
     pre_reg_sp = calc_market_regime(spy_hist, below_200, f"S&P 500 ({spy_tkr})")
 
+    blue = _blue_scan("US")
     raw_by_track: dict[str, list[dict[str, Any]]] = {"NASDAQ100": [], "SP500": []}
     breadth_by_track: dict[str, list[dict[str, Any]]] = {"NASDAQ100": [], "SP500": []}
     health_stats = {"us_universe": len(universe), "us_processed": 0, "us_failed": 0, "us_stale_tickers": 0, "stale_cache": bool(universe["is_stale_cache"].iloc[0]) if ("is_stale_cache" in universe.columns and not universe.empty) else False}
@@ -3452,6 +3493,12 @@ def run_us_tracks(
                 continue
             hist = trim_incomplete_bar(raw_h, "US", trim_bar)
             if hist.empty or float(hist["Close"].iloc[-1]) < min_price:
+                if blue is not None:
+                    ndx = bool(getattr(item, "in_nasdaq100", False))
+                    if ndx:
+                        blue = _add_blue(blue, "NASDAQ100", tkr, item.name, hist, qqq_hist, None, "최저 주가 미달")
+                    if blue is not None and getattr(item, "in_sp500", False) and not (exclude_ndx_in_sp and ndx):
+                        blue = _add_blue(blue, "SP500", tkr, item.name, hist, spy_hist, None, "최저 주가 미달")
                 continue
 
             dv_series = hist["Close"] * hist["Volume"]
@@ -3505,6 +3552,8 @@ def run_us_tracks(
             is_stale_any = False
             if in_ndx and m_cap >= ndx_min_cap and eff_dv >= ndx_min_val:
                 feat_q = compute_features(hist, qqq_hist, cfg, rs_mode=rs_mode, is_risk_off=(pre_reg_ndx.get("regime") == "RISK_OFF"), is_megacap=(m_cap >= 200_000_000_000))
+                if blue is not None:
+                    blue = _add_blue(blue, "NASDAQ100", tkr, item.name, hist, qqq_hist, feat_q)
                 if feat_q is not None:
                     raw_by_track["NASDAQ100"].append({**feat_q, **base_info, "sub_market": "NASDAQ100"})
                     processed_flag = True
@@ -3512,11 +3561,19 @@ def run_us_tracks(
 
             if in_sp and (not exclude_ndx_in_sp or not in_ndx) and m_cap >= sp_min_cap and eff_dv >= sp_min_val:
                 feat_s = compute_features(hist, spy_hist, cfg, rs_mode=rs_mode, is_risk_off=(pre_reg_sp.get("regime") == "RISK_OFF"), is_megacap=(m_cap >= 200_000_000_000))
+                if blue is not None:
+                    blue = _add_blue(blue, "SP500", tkr, item.name, hist, spy_hist, feat_s)
                 if feat_s is not None:
                     raw_by_track["SP500"].append({**feat_s, **base_info, "sub_market": "SP500"})
                     processed_flag = True
                     is_stale_any = is_stale_any or bool(feat_s.get("is_stale_price", False))
 
+            if blue is not None and np.isfinite(eff_dv) and np.isfinite(m_cap) and len(hist) >= 20:
+                if in_ndx and (m_cap < ndx_min_cap or eff_dv < ndx_min_val):
+                    blue = _add_blue(blue, "NASDAQ100", tkr, item.name, hist, qqq_hist, None, "시가총액·거래대금 미달")
+                if (blue is not None and in_sp and not (exclude_ndx_in_sp and in_ndx)
+                        and (m_cap < sp_min_cap or eff_dv < sp_min_val)):
+                    blue = _add_blue(blue, "SP500", tkr, item.name, hist, spy_hist, None, "시가총액·거래대금 미달")
             if processed_flag:
                 health_stats["us_processed"] += 1
                 if is_stale_any:
@@ -3588,6 +3645,8 @@ def run_us_tracks(
         "sub_df": us_sub_df,
         "turnaround": pd.concat(list(turn_map.values()), ignore_index=True) if turn_map else pd.DataFrame(),
     }
+    if blue is not None:
+        extra_meta["blue_dot"] = _finish_blue(blue, {"NASDAQ100": fail_ndx, "SP500": fail_sp}, regimes, health_stats)
     return res_map, all_map, us_merged_all, regimes, extra_meta
 
 def compute_dropped_candidates(
@@ -5558,6 +5617,15 @@ def _publish_artifacts(d_str: str, track_results: dict[str, pd.DataFrame], track
         except Exception as exc:
             _swallow("trend_tracking", exc)
             LOG.warning("[중장기 추적] 보조 자료 갱신 실패: %s", type(exc).__name__)
+        if extra_meta.get("blue_dot") and os.getenv("BLUE_DOT_OBSERVE", "").lower() == "true":
+            try:
+                if __package__:
+                    from .blue_dot import publish as publish_blue
+                else:
+                    from blue_dot import publish as publish_blue
+                publish_blue(base, _json_safe(manifest), extra_meta["blue_dot"], cand, tracking_prices, get_calendar, cfg=cfg)
+            except Exception as exc:
+                LOG.warning("Blue Dot observation skipped: %s", type(exc).__name__)
         LOG.info("[게시] %s 게시 완료 (run_id=%s, 후보 %d / 액션 %d / 차트 %d)", latest, run_id, len(cand), len(action_df), len(charts))
         return latest
     except Exception as exc:
@@ -6040,6 +6108,8 @@ def main() -> int:
             extra_meta["kr_macro_df"] = kr_meta["macro_df"]
             extra_meta["kr_sub_df"] = kr_meta["sub_df"]
             combined_fail_map.update(kr_meta["fail_map"])
+            if "blue_dot" in kr_meta:
+                extra_meta.setdefault("blue_dot", {}).update(kr_meta["blue_dot"])
             if not kr_meta["turnaround"].empty: turn_frames.append(kr_meta["turnaround"])
             success_cnt += 1
         except Exception as exc:
@@ -6059,6 +6129,8 @@ def main() -> int:
             extra_meta["us_macro_df"] = us_meta["macro_df"]
             extra_meta["us_sub_df"] = us_meta["sub_df"]
             combined_fail_map.update(us_meta["fail_map"])
+            if "blue_dot" in us_meta:
+                extra_meta.setdefault("blue_dot", {}).update(us_meta["blue_dot"])
             if not us_meta["turnaround"].empty: turn_frames.append(us_meta["turnaround"])
             success_cnt += 1
         except Exception as exc:
