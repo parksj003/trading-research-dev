@@ -165,6 +165,7 @@
     "engine/tests/test_portfolio_evidence.py": "95697fb064e30c46f9cae80412c68a9abec7d7e22ebe23623e838524624e9ef0",
     "engine/tests/test_price_revision_review.py": "56cda68fee027ede38e8e9019304a60d7c57e8230e9c00fb722f8bf12d58aaa7",
     "engine/tests/test_reviewed_calendar.py": "2babb28e49fb32c219bcdaca5fa9f52ce61543f1b335d4f4a707cad4bd1ebe9a",
+    "engine/tests/test_risk_summary.py": "68c59878004435d0e2db0593b757272c1997aad3f78e4972063362659fc117f1",
     "engine/tests/test_safe_followup.py": "c2d8498be546f9bb1383e3a406847d4a5af4b51d0d16d6c1d3ceed37f8cf011c",
     "engine/tests/test_scheduler.cjs": "ef63dc124a7a527256d8f3c10c9f993ed7292e35fec44eaee00c1e3d9d25a233",
     "engine/tests/test_sector_review.py": "bcb1fcef6e37b40c73aab457f7439a35935cc810d8181a0d13f627b0e791a301",
