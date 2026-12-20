@@ -174,3 +174,57 @@ def test_missing_yfinance_metadata_fields_are_unavailable_not_identity_conflicts
     with pytest.raises(Unavailable,match='CURRENCY_MISMATCH'):
         _verified_identity({**metadata(spec),'currency':'USD'},spec)
 
+
+
+def test_expired_adjusted_listing_can_refresh_under_raw_backlog():
+    """A staged adjusted series must get a chance to renew its identity."""
+    adjusted = foreign('NYSE:ADJ', 'USD')
+    raw = [foreign(f'NYSE:RAW{i}', 'USD') for i in range(16)]
+    rows = raw + [adjusted]
+    spec = specification(adjusted)
+    fake = NoMetadata({spec['candidates'][0]: spec})
+    first = snapshot([adjusted], Direct(), YFinanceBatch(fake.download, fake.ticker, max_symbols=1))
+    prior = snapshot(rows, Direct(), prior=first, run='20261112T230001Z-added')
+    for item in prior['instruments'].values():
+        item.update(status='retained', reason='PROVIDER_REQUEST_BUDGET_DEFERRED',
+                    expected_session='2026-11-13')
+    later = datetime(2026, 11, 24, 23, tzinfo=timezone.utc)
+    def download(**kw):
+        frame = prices(kw['tickers'])
+        frame.loc[pd.Timestamp('2026-11-24')] = frame.iloc[-1]
+        return frame
+    direct = Direct()
+    result = build_snapshot(rows, catalog_sha256=digest(csv_bytes(rows)),
+        core=dict(run_id='20261124T230000Z-next', generated_at=later.isoformat()),
+        core_commit='b'*40, workflow_run_id='456', cutoff=later, provider=direct,
+        previous=prior, clock=lambda:later, max_provider_requests=8,
+        yf_batch=YFinanceBatch(download, fake.ticker, max_symbols=1))
+    entry = result['instruments'][adjusted['symbol']]
+    assert entry['status'] == 'current'
+    assert entry['adjustment'] == YF_BASIS
+    assert entry['last_final_session'] == '2026-11-24'
+    assert direct.operations.count(('NYSE:ADJ', {'metadata_only': True})) == 1
+    assert direct.calls == 8
+    assert result['catalog_order'] == [r['symbol'] for r in rows]
+
+
+@pytest.mark.parametrize('reserved,expected', [(0, 0), (3, 0), (8, 2), (16, 4), (64, 4)])
+def test_listing_renewals_only_prioritize_eligible_adjusted_advances(reserved, expected):
+    from watchlist.manual_eod_cache import attest_identity
+    from watchlist.manual_eod_publish import _renewal_priority
+
+    rows = [foreign(f'NYSE:S{i}', 'USD') for i in range(12)]
+    symbols = [row['symbol'] for row in rows]
+    prior = {s: dict(adjustment=YF_BASIS, reason='YFINANCE_REFRESH_DEFERRED',
+                     last_final_session='2026-11-11') for s in symbols}
+    staged = {s: dict(rows=[dict(d='2026-11-12')],
+                      reason='YFINANCE_LISTING_METADATA_UNAVAILABLE') for s in symbols}
+    spec = specification(rows[0])
+    _, identity, _ = Direct().fetch(spec, CUT, metadata_only=True)
+    prior[symbols[0]]['listing_identity'] = attest_identity(spec, identity, CUT)
+    prior[symbols[1]]['adjustment'] = RAW_BASIS
+    staged[symbols[2]]['reason'] = 'YFINANCE_EXCHANGE_MISMATCH'
+    staged[symbols[3]]['rows'] = []
+    staged[symbols[4]]['rows'][0]['d'] = '2026-11-11'
+    prior[symbols[5]]['reason'] = 'INVALID_REAL_OHLC'
+    assert _renewal_priority(rows, prior, staged, CUT, reserved) == set(symbols[6:6+expected])

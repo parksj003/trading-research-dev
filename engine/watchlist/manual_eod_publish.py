@@ -135,6 +135,35 @@ def _balanced_collection_order(rows, run_id, prior):
     return ordered+unsupported
 
 
+def _renewal_priority(rows, prior, staged, now, reservation):
+    """Give a bounded head start to adjusted bars waiting only on listing evidence.
+
+    Keep market round robin among candidates. This changes queue order only:
+    normal identity checks, overlap checks and per-call limits still apply.
+    """
+    limit = min(4, reservation // 4)
+    selected = set()
+    if not limit:
+        return selected
+    for row in rows:
+        symbol = row['symbol']
+        old = prior[symbol]
+        attempt = staged.get(symbol)
+        if (old.get('adjustment') != YF_BASIS
+                or old.get('reason') not in ('PROVIDER_REQUEST_BUDGET_DEFERRED', 'YFINANCE_REFRESH_DEFERRED')
+                or not attempt or not attempt.get('rows')
+                or attempt['rows'][-1]['d'] <= old['last_final_session']
+                or attempt.get('reason') != 'YFINANCE_LISTING_METADATA_UNAVAILABLE'):
+            continue
+        spec = specification(row)
+        evidence = old.get('listing_identity') or old.get('identity_evidence')
+        if valid_identity(spec, evidence, now) is None:
+            selected.add(symbol)
+            if len(selected) == limit:
+                break
+    return selected
+
+
 def _recent_confirmed_lag(old,target,now):
     """Avoid repeated same-session provider-lag probes on consecutive reruns.
 
@@ -277,6 +306,8 @@ def build_snapshot(rows,*,catalog_sha256,core,core_commit,workflow_run_id,cutoff
     # YahooDaily.max_calls and the global 64-request publisher cap.
     refresh_rows=[r for r in collection_rows if (prior.get(r['symbol']) or {}).get('bars')]
     cold_rows=[r for r in collection_rows if not (prior.get(r['symbol']) or {}).get('bars')]
+    renewals = _renewal_priority(refresh_rows, prior, yf_batch.results, clock(),
+        min(DIRECT_REFRESH_RESERVED_REQUESTS, primary_http_limit)) if yf_batch is not None else set()
     def refresh_priority(row):
         """Recover budget-deferred real candles ahead of proven OHLC defects.
 
@@ -284,6 +315,8 @@ def build_snapshot(rows,*,catalog_sha256,core,core_commit,workflow_run_id,cutoff
         tier. The 64-HTTP cap, hard circuit breakers, and independent 8-slot
         close-only reserve remain unchanged. Failed OHLC is never promoted.
         """
+        if row['symbol'] in renewals:
+            return -1
         reason=(prior.get(row['symbol']) or {}).get('reason')
         if reason=='PROVIDER_REQUEST_BUDGET_DEFERRED':
             return 0
