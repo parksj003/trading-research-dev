@@ -40,7 +40,11 @@ SCREEN_KEYS = (
     "max_global_theme_alloc_pct", "max_portfolio_risk_pct", "risk_off_max_portfolio_risk_pct",
 )
 ACTION_FIELDS = ("is_leading_sector", "is_breakout", "is_true_vcp")
-UNCLASSIFIED = {"", "unknown", "none", "null", "nan", "n/a", "일반산업", "미분류"}
+# The publisher can supply a fallback theme even with a populated sector.
+UNCLASSIFIED = {
+    "", "unknown", "none", "null", "nan", "n/a", "일반산업", "미분류",
+    "기타·미분류", "기타·일반산업",
+}
 
 
 def identity(document):
