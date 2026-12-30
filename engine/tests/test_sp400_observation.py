@@ -317,3 +317,66 @@ def test_full_scan_price_gaps_and_recovery(tmp_path, monkeypatch):
     assert recovered["status"] == "ok"
     assert recovered["metrics"]["full_scan_price_gaps"] == {}
     assert recovered["scan"]["full_scan_date"] == "2025-11-25"
+
+
+def test_recover_confirmed_boundary_without_second_download(tmp_path, monkeypatch):
+    import yfinance
+    day = observation.latest_session(datetime.now(timezone.utc))
+    full = core.tag_raw_price_quality(bars(day, periods=270))
+    old = full.iloc[:-10].copy()
+    data = tmp_path / "core"
+    state = tmp_path / "observer"
+    path = state / "us_history_cache" / "TEST.pkl"
+    path.parent.mkdir(parents=True)
+    old.to_pickle(path)
+    before = path.read_bytes()
+    raw = full.drop(old.index[-1])[["Open", "High", "Low", "Close", "Volume"]]
+    batch = pd.concat({"TEST": raw, "OTHER": raw}, axis=1)
+    calls = []
+    def download(tickers, **kwargs):
+        calls.append(tickers)
+        return batch
+    monkeypatch.setattr(yfinance, "download", download)
+    metrics = dict(price_targets=0, price_cache_hits=0, price_cache_misses=0,
+                   download_batch_calls=0, download_batch_retries=0, price_missing_or_stale=0)
+    adapter = sp400_prices.Prices(deepcopy(core.DEFAULT_CONFIG), data, state)
+    frames = adapter.histories(["TEST", "OTHER"], day, metrics)
+    assert metrics["boundary_recovery"] == {"TEST": "retained_confirmed_boundary"}
+    assert frames["TEST"].index.equals(full.index)
+    assert frames["TEST"].Close.equals(full.Close)
+    assert metrics["price_missing_or_stale"] == 0
+    assert path.read_bytes() == before and not data.exists()
+    assert calls == [["OTHER", "TEST"]]
+
+
+@pytest.mark.parametrize("fault", ["adjustment", "gap", "invalid", "unconfirmed", "basis",
+                                   "present", "lag", "duplicate", "zero_volume", "identity", "split"])
+def test_boundary_must_fail_closed(fault):
+    day = "2025-11-26"
+    full = core.tag_raw_price_quality(bars(day))
+    saved = full.iloc[:-10].copy()
+    fresh = full.drop(saved.index[-1])
+    if fault == "adjustment":
+        fresh.loc[saved.index[-2], "Open"] *= 1.004
+    elif fault == "gap":
+        fresh = fresh.drop(fresh.index[-2])
+    elif fault == "invalid":
+        fresh.loc[fresh.index[-1], "Low"] = 1e9
+    elif fault == "unconfirmed":
+        saved.loc[saved.index[-1], "_session_confirmed"] = False
+    elif fault == "basis":
+        saved.loc[saved.index[-1], "_base_price_basis"] = "unknown"
+    elif fault == "present":
+        fresh = full
+    elif fault == "lag":
+        fresh = fresh.iloc[:-1]
+    elif fault == "duplicate":
+        fresh = pd.concat([fresh, fresh.tail(1)])
+    elif fault == "zero_volume":
+        fresh.loc[fresh.index[-1], "Volume"] = 0
+    elif fault == "split":
+        fresh.loc[fresh.index[-2], "Stock Splits"] = 2
+    elif fault == "identity":
+        fresh = pd.concat({"OTHER": fresh}, axis=1)
+    with pytest.raises((KeyError, ValueError)):
+        sp400_prices._recover_boundary(saved, fresh, "TEST", day)
