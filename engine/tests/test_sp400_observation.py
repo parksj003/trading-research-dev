@@ -260,6 +260,9 @@ def test_partial_full_scan_keeps_ranks_and_individual_price_dates(tmp_path, miss
     report = run("2025-11-26")
     assert report["status"] == "failed" and report["scan"] == previous["scan"]
     assert report["metrics"]["full_scan_missing_prices"] == 1
+    assert report["metrics"]["full_scan_price_gaps"] == {
+        missing: {"reason": "session_mismatch", "last_bar": "2025-11-25"}
+    }
     assert report["metrics"]["http_requests"] is None
     row = report["candidates"][0]
     assert row["ticker"] == "LOW" and row["rs_score"] == previous["candidates"][0]["rs_score"]
@@ -285,3 +288,32 @@ def test_chart_history_uses_only_confirmed_bars_and_matches_price():
     assert len(observation.candidate_charts([row], {"SYN": history}, {})["SYN"]["d"]) == 3
     history.iloc[-1, history.columns.get_loc("_session_confirmed")] = False
     assert not observation.candidate_charts([row], {"SYN": history}, {})
+
+
+def test_full_scan_price_gaps_and_recovery(tmp_path, monkeypatch):
+    prices = SyntheticPrices()
+    original = prices.histories
+
+    def incomplete(tickers, target, metrics):
+        frames = original(tickers, target, metrics)
+        del frames["LOW"]
+        frames["LARGE"].iloc[-1, frames["LARGE"].columns.get_loc("Close")] = np.nan
+        return frames
+
+    def run(day):
+        return observation.observe(tmp_path, True, at(day), deepcopy(core.DEFAULT_CONFIG),
+                                   prices, synthetic_members)
+
+    monkeypatch.setattr(prices, "histories", incomplete)
+    failed = run("2025-11-24")
+    assert failed["status"] == "failed"
+    assert failed["metrics"]["full_scan_price_gaps"] == {
+        "LOW": {"reason": "no_history", "last_bar": None},
+        "LARGE": {"reason": "invalid_close", "last_bar": "2025-11-24"},
+    }
+    assert run("2025-11-24") == failed and len(prices.calls) == 1
+    monkeypatch.setattr(prices, "histories", original)
+    recovered = run("2025-11-25")
+    assert recovered["status"] == "ok"
+    assert recovered["metrics"]["full_scan_price_gaps"] == {}
+    assert recovered["scan"]["full_scan_date"] == "2025-11-25"

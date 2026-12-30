@@ -210,10 +210,26 @@ def observe(directory, enabled, now, cfg, prices, get_members=constituents):
                 attempted = set(caps) | {BENCH}
                 histories = prices.histories(sorted(attempted), target, metrics)
             with timed(metrics, "screen"):
-                current = [latest_price(histories.get(t)) for t in caps]
-                missing = sum(price is None or price[0] != target for price in current)
-                metrics["full_scan_missing_prices"] = missing
-                if missing:
+                gaps = {}
+                for ticker in sorted(caps):
+                    frame = histories.get(ticker)
+                    price = latest_price(frame)
+                    if price and price[0] == target:
+                        continue
+                    if frame is None or frame.empty:
+                        reason = "no_history"
+                    elif price is None:
+                        reason = "invalid_close"
+                    else:
+                        reason = "session_mismatch"
+                    gaps[ticker] = {
+                        "reason": reason,
+                        "last_bar": (frame.index[-1].date().isoformat()
+                                     if frame is not None and not frame.empty else None),
+                    }
+                metrics["full_scan_missing_prices"] = len(gaps)
+                metrics["full_scan_price_gaps"] = gaps
+                if gaps:
                     raise ValueError("incomplete_constituent_prices")
                 doc["scan"], rows = scan(cfg, members, histories, caps, target, now)
                 doc["scan"]["membership"] = doc["membership"]
