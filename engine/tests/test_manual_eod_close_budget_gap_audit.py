@@ -166,6 +166,9 @@ def test_date_precise_history_audit_omits_weekends_and_preserves_provenance():
     assert d['missing_historical_session_count']==1
     assert d['gap_items'][0]['symbol']=='NYSE:GAPPED'
     assert d['gap_items'][0]['missing_dates']==['2026-11-16']
+    assert d['gap_breakdown']['unresolved_sessions'] == 1
+    assert d['gap_breakdown']['reviewed_halt_sessions'] == 0
+    assert not d['trading_suspension_cause_verified']
     assert d['gap_items'][0]['likely_cause'].startswith('UNDETERMINED_')
     assert d['missing_price_charts'][0]['symbol']=='NYSE:NOTFOUND'
     assert d['missing_price_charts'][0]['next_review']=='LISTING_OR_PROVIDER_IDENTITY_REVIEW'
@@ -186,3 +189,42 @@ def test_read_only_history_audit_blocks_any_output_under_published(monkeypatch,t
             '--published',str(tmp_path/'published'),
             '--output',str(tmp_path/'published'/'manual_eod'/'fake.json')])
 
+
+
+def test_reviewed_halts_exact_dates_only(tmp_path):
+    import json
+    from watchlist.manual_eod_gap_audit import _annotate_gaps
+    path = tmp_path / 'evidence.json'
+    row = dict(symbol='KRX:000001', dates=['2025-01-02'], kind_notices=['20250101000001'])
+    path.write_text(json.dumps([row]))
+    def gap(symbol, market, days):
+        return dict(symbol=symbol, market=market, missing_dates=days, likely_cause='unknown')
+    items = [gap(row['symbol'], 'KR', ['2025-01-02', '2025-01-03']),
+             gap('KRX:000002', 'KR', row['dates']),
+             gap(row['symbol'], 'US', row['dates'])]
+    assert _annotate_gaps(items, path) == dict(evidence_status='loaded',
+                                              reviewed_halt_sessions=1, unresolved_sessions=3)
+    assert items[0]['likely_cause'] == 'MIXED_HALT_AND_UNRESOLVED'
+    assert items[0]['unresolved_dates'] == ['2025-01-03']
+    assert items[0]['reviewed_halt_notices_by_date'] == {'2025-01-02': row['kind_notices']}
+    assert items[1]['likely_cause'] == items[2]['likely_cause'] == 'unknown'
+    single = gap(row['symbol'], 'KR', row['dates'])
+    assert _annotate_gaps([single], path)['unresolved_sessions'] == 0
+    assert single['likely_cause'] == 'REVIEWED_TRADING_SUSPENSION'
+    assert _annotate_gaps([], path)['reviewed_halt_sessions'] == 0
+
+
+def test_missing_or_invalid_review_never_excuses_gaps(tmp_path):
+    import json
+    from watchlist.manual_eod_gap_audit import _annotate_gaps
+    path = tmp_path / 'reviews.json'
+    row = dict(symbol='KRX:000001', dates=['2025-01-02'], kind_notices=['20250101000001'])
+    for raw in (None, '{', json.dumps([row, row]), json.dumps([dict(row, kind_notices=[])]),
+                json.dumps([row, dict(row, dates=['invalid'])])):
+        if raw is not None:
+            path.write_text(raw)
+        gap = dict(symbol=row['symbol'], market='KR', missing_dates=row['dates'])
+        result = _annotate_gaps([gap], path)
+        assert result['evidence_status'] == ('absent' if raw is None else 'invalid')
+        assert result['reviewed_halt_sessions'] == 0
+        assert gap['unresolved_dates'] == row['dates']
