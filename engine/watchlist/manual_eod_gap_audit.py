@@ -6,10 +6,66 @@ causes, substitute prices, or change any published chart.
 """
 from __future__ import annotations
 
+import json
+import re
+from datetime import date
+from pathlib import Path
 from collections import Counter
 
 from .manual_eod_contract import validate_snapshot
 from .manual_eod_sessions import calendar
+
+
+REVIEW_FILE = Path(__file__).with_name('manual_eod_reviewed_halts.json')
+
+
+def _reviewed_halts(path):
+    """Only accept explicit symbol/day pairs with reviewed KRX KIND references."""
+    try:
+        records = json.loads(path.read_text(encoding='utf-8'))
+        if not isinstance(records, list):
+            raise ValueError
+        index = {}
+        for row in records:
+            symbol, days, refs = row['symbol'], row['dates'], row['kind_notices']
+            if (not re.fullmatch(r'KRX:[0-9]{6}', symbol)
+                    or not isinstance(days, list) or not days
+                    or not isinstance(refs, list) or not refs
+                    or not all(re.fullmatch(r'[0-9]{14}', ref) for ref in refs)):
+                raise ValueError
+            for day in days:
+                key = (symbol, day)
+                if date.fromisoformat(day).isoformat() != day or key in index:
+                    raise ValueError
+                index[key] = refs
+        return index, 'loaded'
+    except FileNotFoundError:
+        return {}, 'absent'
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        # Optional evidence must never block publication or hide an unknown gap.
+        return {}, 'invalid'
+
+
+def _annotate_gaps(items, path):
+    index, status = _reviewed_halts(path)
+    reviewed = unresolved = 0
+    for item in items:
+        known, unknown = {}, []
+        for day in item['missing_dates']:
+            refs = index.get((item['symbol'], day)) if item['market'] == 'KR' else None
+            if refs:
+                known[day] = refs
+            else:
+                unknown.append(day)
+        item['reviewed_halt_notices_by_date'] = known
+        item['unresolved_dates'] = unknown
+        if known:
+            item['likely_cause'] = ('MIXED_HALT_AND_UNRESOLVED' if unknown
+                                    else 'REVIEWED_TRADING_SUSPENSION')
+        reviewed += len(known)
+        unresolved += len(unknown)
+    return dict(evidence_status=status, reviewed_halt_sessions=reviewed,
+                unresolved_sessions=unresolved)
 
 
 def _full_missing_dates(market,dates):
@@ -72,7 +128,8 @@ def audit_missing_history(doc):
             review='MULTI_SYMBOL_GAP_SOURCE_COMPARISON_REQUIRED',
             market_calendar_session=True,
             external_stock_price_verified=False))
-    return dict(schema='manual-eod-history-integrity-audit-v1',
+    breakdown = _annotate_gaps(gap_items, REVIEW_FILE)
+    return dict(gap_breakdown=breakdown, schema='manual-eod-history-integrity-audit-v1',
         run_id=doc['run_id'],core_run_id=doc['core_run_id'],
         catalog_sha256=doc['catalog_sha256'],snapshot_generated_at=doc['generated_at'],
         basis='observed exchange-calendar sessions; no price fill',
@@ -88,13 +145,15 @@ def audit_missing_history(doc):
         missing_price_charts=missing_price,
         integrity_failures=integrity_price,
         external_source_comparison_performed=False,
-        trading_suspension_cause_verified=False,
+        # Legacy flag applies only if every historical gap is a reviewed halt.
+        trading_suspension_cause_verified=(breakdown['reviewed_halt_sessions'] > 0
+                                           and not breakdown['unresolved_sessions']
+                                           and not calendar_unverified),
         published_prices_modified=False)
 
 
 def main(argv=None):
     import argparse
-    from pathlib import Path
 
     from .manual_eod_contract import canonical
     from .manual_eod_publish import read_previous
