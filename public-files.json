@@ -159,6 +159,8 @@
     "engine/tests/test_manual_macro_review.py": "560cbb4ff2138083a1b808907973a5ac07dc2f2ffc244f1bb8d511741bf4e9f3",
     "engine/tests/test_market_intelligence.py": "3a83c717465f5981f583e41dfe25c052baf869490b54535048e85999a61e01a5",
     "engine/tests/test_portfolio.py": "b70f6b632d8e27b059a139a101e99dee4516bb3417f6b493fd3b9aa46d4fb07b",
+    "engine/tests/test_portfolio_cohort_classification.py": "0f5f95c3f7d0d1d924cbd9d58b00c2a6f49f6db3a1c2bab1eee7066b1f45e804",
+    "engine/tests/test_portfolio_cohort_classification_store.py": "7c6774a20825d88c0e5da7b0879922c1f55eeb6b769a1594a3194e1b520dcabc",
     "engine/tests/test_portfolio_cohort_fixes.py": "25f48d7abf839c8216878e4551611f5149d6e583d182e31bce31d4ac9946eb45",
     "engine/tests/test_portfolio_cohort_transactions.py": "bae9571df4f59ceb8d5c8046e7ef46052d888bd9b35cd14f28c97fd72988548f",
     "engine/tests/test_portfolio_cohorts.py": "8bf87ca344ae57e47c9347570d76f459c21ef18b89187c95a500f9375e88229b",
