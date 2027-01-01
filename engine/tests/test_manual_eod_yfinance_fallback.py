@@ -228,3 +228,29 @@ def test_listing_renewals_only_prioritize_eligible_adjusted_advances(reserved, e
     staged[symbols[4]]['rows'][0]['d'] = '2026-11-11'
     prior[symbols[5]]['reason'] = 'INVALID_REAL_OHLC'
     assert _renewal_priority(rows, prior, staged, CUT, reserved) == set(symbols[6:6+expected])
+
+
+def test_metadata_only_cache_shares_renewal_limit_without_bypassing_checks():
+    from watchlist.manual_eod_cache import Inspection
+    from watchlist.manual_eod_publish import _renewal_priority
+
+    rows = [foreign(f'NYSE:S{i}', 'USD') for i in range(10)]
+    symbols = [row['symbol'] for row in rows]
+    prior = {s: dict(adjustment=YF_BASIS, reason='PROVIDER_REQUEST_BUDGET_DEFERRED',
+                     last_final_session='2026-11-11') for s in symbols}
+    staged = {s: dict(metadata_only=True, rows=None,
+                      reason='YFINANCE_LISTING_METADATA_UNAVAILABLE') for s in symbols}
+    cache = {s: Inspection('CACHE_IDENTITY_UNVERIFIED', 'identity_pending',
+                           checks={'fresh': True}, rows=[dict(d='2026-11-12')],
+                           basis=YF_BASIS) for s in symbols}
+    del cache[symbols[0]]
+    cache[symbols[1]].classification = 'stale'
+    cache[symbols[2]].basis = RAW_BASIS
+    cache[symbols[3]].rows = []
+    cache[symbols[4]].rows[0]['d'] = '2026-11-11'
+    staged[symbols[5]]['reason'] = 'YFINANCE_EXCHANGE_MISMATCH'
+    staged[symbols[6]].update(metadata_only=False, rows=[dict(d='2026-11-12')])
+    prior[symbols[-1]]['last_final_session'] = '2026-11-02'
+    assert _renewal_priority(rows, prior, staged, CUT, 8, cache) == {symbols[6], symbols[9]}
+    assert _renewal_priority(rows, prior, staged, CUT, 16, cache) == set(symbols[6:])
+    assert _renewal_priority(rows, prior, staged, CUT, 0, cache) == set()
