@@ -5,6 +5,9 @@ import exchange_calendars as xc
 import pandas as pd
 from .session_calendar import get_calendar as reviewed_calendar
 
+# SSE and SZSE annual closures checked through 2027. The installed
+# XSHG calendar can end earlier and remains a separate hard limit.
+CN_REVIEW_END = pd.Timestamp('2027-12-31')
 POLICY='manual-eod-calendar-v1'
 CSAT=('2021-11-18','2022-11-17','2023-11-16','2024-11-14','2025-11-13','2026-11-19')
 MARKETS={'KR':('XKRX','Asia/Seoul'),'US':('XNYS','America/New_York'),
@@ -20,6 +23,7 @@ def calendar(market):
 
 def close_at(market,date):
     date=pd.Timestamp(date).normalize().tz_localize(None)
+    if market=='CN' and date>CN_REVIEW_END:raise ValueError('CN calendar coverage unknown')
     if market=='KR' and date.year>2026:raise ValueError('KR special-hours review ends in 2026')
     cal=calendar(market)
     if not cal.is_session(date):raise ValueError('not an exchange session')
@@ -32,6 +36,7 @@ def latest_session(market,cutoff,buffer_minutes=20):
     cutoff=pd.Timestamp(cutoff)
     if cutoff.tzinfo is None:raise ValueError('aware cutoff required')
     cal=calendar(market);local=cutoff.tz_convert(MARKETS[market][1]).date();date=pd.Timestamp(local)
+    if market=='CN' and date>CN_REVIEW_END:raise ValueError('CN calendar coverage unknown')
     if date>cal.last_session or date<cal.first_session or market=='KR' and date.year>2026:raise ValueError('calendar coverage unknown')
     session=cal.date_to_session(date,direction='previous')
     for _ in range(4):

@@ -11,6 +11,13 @@ from watchlist import trend_watchlist as e
 
 @pytest.mark.parametrize('case', ['current', 'index_delay', 'stock_delay', 'unavailable', 'failed', 'unknown_universe'])
 def test_universe_alias_preserves_price_health_and_screening_semantics(monkeypatch, tmp_path, case):
+    # Keep the synthetic November session independent of the runner's year.
+    class FixtureClock(e.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 11, 6, 18, tzinfo=e.KST).astimezone(tz)
+
+    monkeypatch.setattr(e, 'datetime', FixtureClock)
     cfg=deepcopy(e.DEFAULT_CONFIG)
     # Deliberately screen out all stocks by price; this is not a processing error.
     cfg['market']['kr_min_price']=1e9
