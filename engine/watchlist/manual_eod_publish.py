@@ -135,33 +135,44 @@ def _balanced_collection_order(rows, run_id, prior):
     return ordered+unsupported
 
 
-def _renewal_priority(rows, prior, staged, now, reservation):
+def _renewal_priority(rows, prior, staged, now, reservation, inspections=None):
     """Give a bounded head start to adjusted bars waiting only on listing evidence.
 
     Keep market round robin among candidates. This changes queue order only:
     normal identity checks, overlap checks and per-call limits still apply.
     """
     limit = min(4, reservation // 4)
-    selected = set()
+    eligible = []
     if not limit:
-        return selected
+        return set()
     for row in rows:
         symbol = row['symbol']
         old = prior[symbol]
         attempt = staged.get(symbol)
         if (old.get('adjustment') != YF_BASIS
                 or old.get('reason') not in ('PROVIDER_REQUEST_BUDGET_DEFERRED', 'YFINANCE_REFRESH_DEFERRED')
-                or not attempt or not attempt.get('rows')
-                or attempt['rows'][-1]['d'] <= old['last_final_session']
-                or attempt.get('reason') != 'YFINANCE_LISTING_METADATA_UNAVAILABLE'):
+                or not attempt or attempt.get('reason') != 'YFINANCE_LISTING_METADATA_UNAVAILABLE'):
+            continue
+        prices = attempt.get('rows')
+        if attempt.get('metadata_only'):
+            # The batch deliberately omits prices when the core cache has
+            # confirmed bars. Only the direct listing check needs a slot.
+            cached = (inspections or {}).get(symbol)
+            if (not cached or cached.classification != 'identity_pending'
+                    or cached.basis != YF_BASIS or not cached.checks.get('fresh')):
+                continue
+            prices = cached.rows
+        if not prices or prices[-1]['d'] <= old['last_final_session']:
             continue
         spec = specification(row)
         evidence = old.get('listing_identity') or old.get('identity_evidence')
         if valid_identity(spec, evidence, now) is None:
-            selected.add(symbol)
-            if len(selected) == limit:
-                break
-    return selected
+            eligible.append(symbol)
+    # Reserve at most half for the oldest successful observations. A batch
+    # attempt alone advances last_attempt_at even when identity was missing.
+    oldest = sorted(eligible, key=lambda s: prior[s]['last_final_session'])[:limit // 2]
+    remaining = [s for s in eligible if s not in oldest]
+    return set(oldest + remaining[:limit - len(oldest)])
 
 
 def _recent_confirmed_lag(old,target,now):
@@ -307,7 +318,7 @@ def build_snapshot(rows,*,catalog_sha256,core,core_commit,workflow_run_id,cutoff
     refresh_rows=[r for r in collection_rows if (prior.get(r['symbol']) or {}).get('bars')]
     cold_rows=[r for r in collection_rows if not (prior.get(r['symbol']) or {}).get('bars')]
     renewals = _renewal_priority(refresh_rows, prior, yf_batch.results, clock(),
-        min(DIRECT_REFRESH_RESERVED_REQUESTS, primary_http_limit)) if yf_batch is not None else set()
+        min(DIRECT_REFRESH_RESERVED_REQUESTS, primary_http_limit), cache_inspections) if yf_batch is not None else set()
     def refresh_priority(row):
         """Recover budget-deferred real candles ahead of proven OHLC defects.
 
